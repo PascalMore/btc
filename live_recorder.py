@@ -19,6 +19,8 @@
 from __future__ import annotations
 
 import argparse
+import ctypes
+import heapq
 import json
 import math
 import os
@@ -44,8 +46,25 @@ import live_simulator as ls  # noqa: E402
 TZ = timezone(timedelta(hours=8))
 API_BASE = ls.API_BASE
 PREDICT_WS = ls.PREDICT_WS
-SPOT_WS = ls.SPOT_WS
+SPOT_WS_MINITICKER = "wss://data-stream.binance.vision/ws/btcusdt@miniTicker"
+SPOT_WS_AGGTRADE = "wss://data-stream.binance.vision/ws/btcusdt@aggTrade"
+SPOT_WS = SPOT_WS_MINITICKER
 REFERENCE_TOPIC = ls.REFERENCE_TOPIC
+
+
+def _lower_process_priority():
+    """Set Windows process priority to BELOW_NORMAL so background recording never stutters foreground apps."""
+    if os.name != "nt":
+        return
+    try:
+        k32 = ctypes.windll.kernel32
+        k32.GetCurrentProcess.restype = ctypes.c_void_p
+        k32.SetPriorityClass.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+        k32.SetPriorityClass.restype = ctypes.c_int
+        handle = k32.GetCurrentProcess()
+        k32.SetPriorityClass(handle, 0x00004000)  # BELOW_NORMAL_PRIORITY_CLASS
+    except Exception:
+        pass
 
 
 def _now_ms() -> int:
@@ -58,40 +77,62 @@ def _fmt_ts(ts: float | None = None) -> str:
 
 def _compress_json(obj) -> bytes:
     raw = json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-    return zlib.compress(raw, level=6)
+    # level=1 is ~4-5x faster CPU than level=6 with nearly identical size on small JSON frames
+    return zlib.compress(raw, level=1)
 
 
-def _top_price_pair(msg: dict):
-    """Extract (best_bid_price, best_ask_price) for 0ms price-change detection."""
-    data = msg.get("data")
-    if not isinstance(data, dict):
-        return (None, None)
-    bids = [float(lv[0]) for lv in (data.get("bids") or []) if isinstance(lv, (list, tuple)) and len(lv) >= 2 and ls.finite(lv[0]) and ls.finite(lv[1]) and float(lv[1]) > 0]
-    asks = [float(lv[0]) for lv in (data.get("asks") or []) if isinstance(lv, (list, tuple)) and len(lv) >= 2 and ls.finite(lv[0]) and ls.finite(lv[1]) and float(lv[1]) > 0]
-    return (max(bids) if bids else None, min(asks) if asks else None)
-
-
-def _prune_orderbook_msg(msg: dict, top_n: int = 10) -> dict:
-    """Trim deep junk levels beyond top_n best bids (highest) and asks (lowest).
-    Preserves exact top-of-book & FOK depth for BOTH Up and Down sides (100% lossless for backtesting).
+def _extract_top_and_prune(msg: dict, top_n: int = 10, do_prune: bool = True):
+    """Single-pass fast extraction of (best_bid, best_ask) + optional Top-N pruning via heapq.
+    Avoids scanning and sorting 99 levels twice per incoming orderbook frame.
     """
     data = msg.get("data")
     if not isinstance(data, dict):
-        return msg
+        return (None, None), msg
+    raw_bids = data.get("bids") or []
+    raw_asks = data.get("asks") or []
+
+    # Fast scan without repeated ls.finite() call overhead
+    valid_b = []
+    best_b = None
+    for lv in raw_bids:
+        try:
+            p = float(lv[0])
+            q = float(lv[1])
+            if q > 0.0 and math.isfinite(p) and math.isfinite(q):
+                valid_b.append((p, lv))
+                if best_b is None or p > best_b:
+                    best_b = p
+        except (TypeError, ValueError, IndexError):
+            continue
+
+    valid_a = []
+    best_a = None
+    for lv in raw_asks:
+        try:
+            p = float(lv[0])
+            q = float(lv[1])
+            if q > 0.0 and math.isfinite(p) and math.isfinite(q):
+                valid_a.append((p, lv))
+                if best_a is None or p < best_a:
+                    best_a = p
+        except (TypeError, ValueError, IndexError):
+            continue
+
+    if not do_prune:
+        return (best_b, best_a), msg
+
     new_data = dict(data)
-    bids = data.get("bids")
-    if isinstance(bids, list) and len(bids) > top_n:
-        valid_b = [lv for lv in bids if isinstance(lv, (list, tuple)) and len(lv) >= 2 and ls.finite(lv[0]) and ls.finite(lv[1]) and float(lv[1]) > 0]
-        valid_b.sort(key=lambda lv: float(lv[0]), reverse=True)
-        new_data["bids"] = valid_b[:top_n]
-    asks = data.get("asks")
-    if isinstance(asks, list) and len(asks) > top_n:
-        valid_a = [lv for lv in asks if isinstance(lv, (list, tuple)) and len(lv) >= 2 and ls.finite(lv[0]) and ls.finite(lv[1]) and float(lv[1]) > 0]
-        valid_a.sort(key=lambda lv: float(lv[0]))
-        new_data["asks"] = valid_a[:top_n]
+    if len(valid_b) > top_n:
+        new_data["bids"] = [lv for _, lv in heapq.nlargest(top_n, valid_b, key=lambda x: x[0])]
+    else:
+        new_data["bids"] = [lv for _, lv in valid_b]
+    if len(valid_a) > top_n:
+        new_data["asks"] = [lv for _, lv in heapq.nsmallest(top_n, valid_a, key=lambda x: x[0])]
+    else:
+        new_data["asks"] = [lv for _, lv in valid_a]
     out = dict(msg)
     out["data"] = new_data
-    return out
+    return (best_b, best_a), out
 
 
 def parse_proxy_config(proxy_arg: str | None, no_proxy: bool = False) -> dict:
@@ -148,6 +189,8 @@ def init_db(db_path: Path) -> sqlite3.Connection:
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA synchronous=NORMAL")
     conn.execute("PRAGMA temp_store=MEMORY")
+    conn.execute("PRAGMA cache_size=-16000")
+    conn.execute("PRAGMA wal_autocheckpoint=4000")
     conn.executescript(
         """
         CREATE TABLE IF NOT EXISTS rounds (
@@ -235,7 +278,8 @@ class LiveSQLiteRecorder:
     """Headless 24/7 recorder writing 100% btc_simulator_gui-compatible SQLite live data."""
 
     def __init__(self, db_path: Path, api_key: str, proxy_cfg: dict, verbose: bool = True,
-                 compact: bool = True, book_top_n: int = 10, book_min_interval_ms: int = 150):
+                 compact: bool = True, book_top_n: int = 10, book_min_interval_ms: int = 150,
+                 spot_mode: str = "miniTicker", flush_interval_s: float = 3.0):
         self.db_path = db_path
         self.api_key = api_key.strip()
         self.proxy_cfg = proxy_cfg
@@ -243,8 +287,11 @@ class LiveSQLiteRecorder:
         self.compact = bool(compact)
         self.book_top_n = max(1, int(book_top_n))
         self.book_min_interval_ms = max(0, int(book_min_interval_ms))
+        self.spot_mode = str(spot_mode or "miniTicker")
+        self.flush_interval_s = max(0.5, float(flush_interval_s))
         self._last_book_frame_ms: dict[int | None, int] = {}
         self._last_book_top_px: dict[int | None, tuple] = {}
+        self._round_sig: dict[str, tuple] = {}  # deduplicate unchanged REST round upserts
 
         self.stop_event = threading.Event()
         self.lock = threading.RLock()
@@ -302,29 +349,34 @@ class LiveSQLiteRecorder:
 
     def _ingest_categories(self, categories: list[dict], source_path: str):
         recv_ms = _now_ms()
-        self._enqueue("metadata", (recv_ms, source_path, _compress_json(categories)))
+        any_changed = False
         for cat in categories:
             try:
                 parsed = ls.parse_round(cat)
             except Exception:
                 continue
+            rid = parsed["id"]
             mid = int(parsed["market_id"])
             yes_name = "Up" if parsed["yes_up"] else "Down"
-            raw_json = json.dumps(cat, ensure_ascii=False, separators=(",", ":"))
-            self._enqueue(
-                "round",
-                (
-                    parsed["id"],
-                    parsed["start"],
-                    parsed["end"],
-                    mid,
-                    parsed["target"],
-                    parsed["final"],
-                    parsed.get("provider"),
-                    yes_name,
-                    raw_json,
-                ),
-            )
+            sig = (parsed["target"], parsed["final"], parsed.get("fee_bps"))
+            if self._round_sig.get(rid) != sig:
+                self._round_sig[rid] = sig
+                any_changed = True
+                raw_json = json.dumps(cat, ensure_ascii=False, separators=(",", ":"))
+                self._enqueue(
+                    "round",
+                    (
+                        rid,
+                        parsed["start"],
+                        parsed["end"],
+                        mid,
+                        parsed["target"],
+                        parsed["final"],
+                        parsed.get("provider"),
+                        yes_name,
+                        raw_json,
+                    ),
+                )
             fee_bps = parsed.get("fee_bps")
             if fee_bps is not None and math.isfinite(float(fee_bps)):
                 prev = self.last_fee_bps.get(mid)
@@ -332,11 +384,13 @@ class LiveSQLiteRecorder:
                     self.last_fee_bps[mid] = float(fee_bps)
                     self._enqueue("fee", (recv_ms, mid, float(fee_bps)))
             with self.lock:
-                self.rounds[parsed["id"]] = parsed
+                self.rounds[rid] = parsed
                 if parsed["final"] is None:
-                    self.pending_settle[parsed["id"]] = float(parsed["end"])
+                    self.pending_settle[rid] = float(parsed["end"])
                 else:
-                    self.pending_settle.pop(parsed["id"], None)
+                    self.pending_settle.pop(rid, None)
+        if any_changed:
+            self._enqueue("metadata_raw", (recv_ms, source_path, categories))
 
     def _seed_pending_from_db(self):
         """Load any previously recorded rounds that are missing official final price."""
@@ -353,18 +407,24 @@ class LiveSQLiteRecorder:
 
     def _discovery_loop(self):
         self._seed_pending_from_db()
+        last_active_poll = 0.0
         last_settle_poll = 0.0
         while not self.stop_event.is_set():
             try:
-                path = "/series/btc-updown-5m/rounds?status=ACTIVE&first=20"
-                cats = self._api_get(path)
-                if isinstance(cats, list):
-                    self._ingest_categories(cats, path)
                 now = time.time()
-                if now - last_settle_poll >= 15.0:
+                cur = self._active_round(now)
+                need_fast_poll = (cur is None) or (cur.get("target") is None) or ((now % 300.0) >= 290.0) or ((now % 300.0) <= 12.0)
+                active_interval = 4.0 if need_fast_poll else 25.0
+                if now - last_active_poll >= active_interval:
+                    last_active_poll = now
+                    path = "/series/btc-updown-5m/rounds?status=ACTIVE&first=20"
+                    cats = self._api_get(path)
+                    if isinstance(cats, list):
+                        self._ingest_categories(cats, path)
+                if now - last_settle_poll >= 20.0:
                     last_settle_poll = now
                     with self.lock:
-                        due = [rid for rid, end_ts in sorted(self.pending_settle.items(), key=lambda kv: kv[1], reverse=True) if now >= end_ts + 25.0][:8]
+                        due = [rid for rid, end_ts in sorted(self.pending_settle.items(), key=lambda kv: kv[1], reverse=True) if now >= end_ts + 25.0][:6]
                     for rid in due:
                         if self.stop_event.is_set():
                             break
@@ -380,7 +440,7 @@ class LiveSQLiteRecorder:
             except Exception as err:
                 self.stats["errors"] += 1
                 self._log(f"[WARN] REST 局次拉取失败: {type(err).__name__}: {str(err)[:120]}")
-            self.stop_event.wait(5.0)
+            self.stop_event.wait(3.0)
 
     def _prediction_ws_loop(self):
         import websocket
@@ -402,22 +462,26 @@ class LiveSQLiteRecorder:
                 self._enqueue("stream_event", (_now_ms(), "prediction", 1))
                 self._log("Predict.fun WebSocket 已连接")
 
+                last_sub_check = 0.0
                 while not self.stop_event.is_set():
-                    cur = self._active_round()
-                    wanted = {REFERENCE_TOPIC}
-                    if cur:
-                        mid_s = str(cur["market_id"])
-                        wanted.update({"predictOrderbook/" + mid_s, "predictTradingStatus/" + mid_s})
+                    now_m = time.monotonic()
+                    if now_m - last_sub_check >= 1.0 or not subscribed:
+                        last_sub_check = now_m
+                        cur = self._active_round()
+                        wanted = {REFERENCE_TOPIC}
+                        if cur:
+                            mid_s = str(cur["market_id"])
+                            wanted.update({"predictOrderbook/" + mid_s, "predictTradingStatus/" + mid_s})
 
-                    for topic in subscribed - wanted:
-                        req_id += 1
-                        sock.send(json.dumps({"method": "unsubscribe", "requestId": req_id, "params": [topic]}))
-                    subscribed &= wanted
-                    for topic in wanted - subscribed:
-                        req_id += 1
-                        req_map[req_id] = topic
-                        sock.send(json.dumps({"method": "subscribe", "requestId": req_id, "params": [topic]}))
-                        subscribed.add(topic)
+                        for topic in subscribed - wanted:
+                            req_id += 1
+                            sock.send(json.dumps({"method": "unsubscribe", "requestId": req_id, "params": [topic]}))
+                        subscribed &= wanted
+                        for topic in wanted - subscribed:
+                            req_id += 1
+                            req_map[req_id] = topic
+                            sock.send(json.dumps({"method": "subscribe", "requestId": req_id, "params": [topic]}))
+                            subscribed.add(topic)
 
                     try:
                         raw_msg = sock.recv()
@@ -451,21 +515,24 @@ class LiveSQLiteRecorder:
 
                     if topic.startswith("predictOrderbook/"):
                         should_write = True
-                        if self.compact and self.book_min_interval_ms > 0:
-                            cur_top_px = _top_price_pair(msg)
-                            prev_top_px = self._last_book_top_px.get(frame_mid)
-                            prev_ms = self._last_book_frame_ms.get(frame_mid, 0)
-                            # 变价 0ms 瞬记（绝不丢任何买一/卖一跳价与 OFI 关键帧），仅对同价挂单量抖动做节流
-                            if cur_top_px == prev_top_px and (recv_ms - prev_ms < self.book_min_interval_ms):
-                                should_write = False
-                            else:
-                                self._last_book_top_px[frame_mid] = cur_top_px
-                                self._last_book_frame_ms[frame_mid] = recv_ms
+                        if self.compact:
+                            cur_top_px, frame_obj = _extract_top_and_prune(msg, self.book_top_n, do_prune=True)
+                            if self.book_min_interval_ms > 0:
+                                prev_top_px = self._last_book_top_px.get(frame_mid)
+                                prev_ms = self._last_book_frame_ms.get(frame_mid, 0)
+                                # 变价 0ms 瞬记（绝不丢任何买一/卖一跳价与 OFI 关键帧），仅对同价挂单量抖动做节流
+                                if cur_top_px == prev_top_px and (recv_ms - prev_ms < self.book_min_interval_ms):
+                                    should_write = False
+                                else:
+                                    self._last_book_top_px[frame_mid] = cur_top_px
+                                    self._last_book_frame_ms[frame_mid] = recv_ms
+                        else:
+                            frame_obj = msg
                         if should_write:
-                            frame_obj = _prune_orderbook_msg(msg, self.book_top_n) if self.compact else msg
-                            self._enqueue("frame", (recv_ms, topic, frame_mid, _compress_json(frame_obj)))
+                            # 将压缩移至 writer 线程，避免阻塞 WS 接收热路径
+                            self._enqueue("frame_raw", (recv_ms, topic, frame_mid, frame_obj))
                     else:
-                        self._enqueue("frame", (recv_ms, topic, frame_mid, _compress_json(msg)))
+                        self._enqueue("frame_raw", (recv_ms, topic, frame_mid, msg))
 
                     if msg.get("type") == "R":
                         requested = req_map.get(msg.get("requestId"), "")
@@ -519,15 +586,20 @@ class LiveSQLiteRecorder:
     def _spot_ws_loop(self):
         import websocket
 
+        # 默认用 btcusdt@miniTicker（1 Hz，每 1 秒推一次最新成交价 c 与时间戳 E），
+        # 相比 btcusdt@trade（每秒数百至上千条逐笔成交）降低代理与 Python CPU 占用 99%！
+        ws_url = SPOT_WS_MINITICKER if self.spot_mode == "miniTicker" else (
+            SPOT_WS_AGGTRADE if self.spot_mode == "aggTrade" else ls.SPOT_WS
+        )
         backoff = 1.0
         while not self.stop_event.is_set():
             sock = None
             try:
-                sock = websocket.create_connection(SPOT_WS, timeout=2.0, **self.proxy_cfg["ws_kwargs"])
+                sock = websocket.create_connection(ws_url, timeout=2.0, **self.proxy_cfg["ws_kwargs"])
                 backoff = 1.0
                 with self.lock:
                     self.spot_connected = True
-                self._log("币安现货 WebSocket 已连接")
+                self._log(f"币安现货 WebSocket 已连接 ({self.spot_mode})")
                 while not self.stop_event.is_set():
                     try:
                         raw_msg = sock.recv()
@@ -537,7 +609,7 @@ class LiveSQLiteRecorder:
                         raise ConnectionError("币安流关闭")
                     data = json.loads(raw_msg)
                     data = data.get("data", data)
-                    px = ls.number(data.get("p"))
+                    px = ls.number(data.get("c") if "c" in data else data.get("p"))
                     if px is not None:
                         recv_ms = _now_ms()
                         ev_ms = int(data.get("T", data.get("E", recv_ms)))
@@ -632,50 +704,77 @@ class LiveSQLiteRecorder:
             conn.execute("INSERT INTO stream_events(recv_ms, stream, connected) VALUES(?,?,?)", (_now_ms(), "prediction", 0))
             conn.commit()
             last_status = time.time()
+            last_flush = time.monotonic()
+            pending_batch = []
+
+            def flush_batch():
+                nonlocal pending_batch, last_flush
+                if not pending_batch:
+                    return
+                with conn:
+                    for kind, val in pending_batch:
+                        if kind == "frame_raw":
+                            recv_ms, topic, frame_mid, obj = val
+                            conn.execute(
+                                "INSERT INTO frames(recv_ms, topic, market_id, payload) VALUES(?,?,?,?)",
+                                (recv_ms, topic, frame_mid, _compress_json(obj)),
+                            )
+                            self.stats["frames"] += 1
+                        elif kind == "frame":
+                            conn.execute("INSERT INTO frames(recv_ms, topic, market_id, payload) VALUES(?,?,?,?)", val)
+                            self.stats["frames"] += 1
+                        elif kind == "sample":
+                            conn.execute(
+                                "INSERT OR REPLACE INTO samples VALUES(" + ",".join(["?"] * 31) + ")",
+                                val,
+                            )
+                            self.stats["samples"] += 1
+                        elif kind == "round":
+                            conn.execute(
+                                """
+                                INSERT INTO rounds(id, start, end, market_id, target, final, provider, yes_name, raw)
+                                VALUES(?,?,?,?,?,?,?,?,?)
+                                ON CONFLICT(id) DO UPDATE SET
+                                    target = COALESCE(excluded.target, rounds.target),
+                                    final = COALESCE(excluded.final, rounds.final),
+                                    raw = excluded.raw
+                                """,
+                                val,
+                            )
+                        elif kind == "fee":
+                            conn.execute("INSERT INTO fee_history(recv_ms, market_id, fee_bps) VALUES(?,?,?)", val)
+                        elif kind == "metadata_raw":
+                            recv_ms, spath, obj = val
+                            conn.execute(
+                                "INSERT INTO metadata(recv_ms, path, payload) VALUES(?,?,?)",
+                                (recv_ms, spath, _compress_json(obj)),
+                            )
+                        elif kind == "metadata":
+                            conn.execute("INSERT INTO metadata(recv_ms, path, payload) VALUES(?,?,?)", val)
+                        elif kind == "stream_event":
+                            conn.execute("INSERT INTO stream_events(recv_ms, stream, connected) VALUES(?,?,?)", val)
+                pending_batch = []
+                last_flush = time.monotonic()
+
             while not self.stop_event.is_set() or not self.write_q.empty():
-                batch = []
                 try:
                     item = self.write_q.get(timeout=0.5)
-                    batch.append(item)
-                    while len(batch) < 400:
-                        batch.append(self.write_q.get_nowait())
+                    pending_batch.append(item)
+                    while len(pending_batch) < 600:
+                        pending_batch.append(self.write_q.get_nowait())
                 except queue.Empty:
                     pass
 
-                if batch:
-                    with conn:
-                        for kind, val in batch:
-                            if kind == "frame":
-                                conn.execute("INSERT INTO frames(recv_ms, topic, market_id, payload) VALUES(?,?,?,?)", val)
-                                self.stats["frames"] += 1
-                            elif kind == "sample":
-                                conn.execute(
-                                    "INSERT OR REPLACE INTO samples VALUES(" + ",".join(["?"] * 31) + ")",
-                                    val,
-                                )
-                                self.stats["samples"] += 1
-                            elif kind == "round":
-                                # Preserve existing target/final if newer response omits them
-                                conn.execute(
-                                    """
-                                    INSERT INTO rounds(id, start, end, market_id, target, final, provider, yes_name, raw)
-                                    VALUES(?,?,?,?,?,?,?,?,?)
-                                    ON CONFLICT(id) DO UPDATE SET
-                                        target = COALESCE(excluded.target, rounds.target),
-                                        final = COALESCE(excluded.final, rounds.final),
-                                        raw = excluded.raw
-                                    """,
-                                    val,
-                                )
-                            elif kind == "fee":
-                                conn.execute("INSERT INTO fee_history(recv_ms, market_id, fee_bps) VALUES(?,?,?)", val)
-                            elif kind == "metadata":
-                                conn.execute("INSERT INTO metadata(recv_ms, path, payload) VALUES(?,?,?)", val)
-                            elif kind == "stream_event":
-                                conn.execute("INSERT INTO stream_events(recv_ms, stream, connected) VALUES(?,?,?)", val)
+                now_m = time.monotonic()
+                if pending_batch and (
+                    len(pending_batch) >= 500
+                    or (now_m - last_flush) >= self.flush_interval_s
+                    or self.stop_event.is_set()
+                ):
+                    flush_batch()
 
                 now = time.time()
-                if now - last_status >= 30.0:
+                if now - last_status >= 60.0:
                     last_status = now
                     cur = self._active_round()
                     size_mb = self.db_path.stat().st_size / (1024 * 1024) if self.db_path.exists() else 0.0
@@ -688,12 +787,17 @@ class LiveSQLiteRecorder:
                         f"Ref={ref_p or 0:.1f} Spot={sp_p or 0:.1f} | "
                         f"样本={self.stats['samples']} 帧={self.stats['frames']} | 库大小={size_mb:.1f}MB"
                     )
+            flush_batch()
         finally:
             conn.commit()
             conn.close()
 
     def run(self, duration_seconds: float | None = None):
-        mode_str = f"智能精简模式 (Top-{self.book_top_n}档, 变价0ms瞬记/同价{self.book_min_interval_ms}ms节流)" if self.compact else "全量原始模式"
+        _lower_process_priority()
+        mode_str = (
+            f"低占用智能精简 (Top-{self.book_top_n}档, 变价0ms/同价{self.book_min_interval_ms}ms, Spot={self.spot_mode}, {self.flush_interval_s:.0f}s批量落盘)"
+            if self.compact else f"全量原始模式 (Spot={self.spot_mode})"
+        )
         self._log(f"启动独立实盘录制器 [{mode_str}] -> {self.db_path}")
         self._log(f"代理配置: {self.proxy_cfg['url'] or '直连 / 系统透明代理'}")
         threads = [
@@ -802,6 +906,8 @@ def main():
     parser.add_argument("--full", action="store_true", help="关闭默认精简模式，录制全量 99 档不节流盘口（约 2.8GB/天）")
     parser.add_argument("--top-levels", type=int, default=10, help="精简模式保留买卖最优档位数（默认 10 档）")
     parser.add_argument("--book-interval-ms", type=int, default=150, help="精简模式同价盘口帧最小写入间隔毫秒（默认 150ms；买一/卖一变价始终 0ms 瞬记）")
+    parser.add_argument("--spot-stream", choices=("miniTicker", "aggTrade", "trade"), default="miniTicker", help="币安现货流（默认 miniTicker=1Hz 极低占用；可选 aggTrade/trade）")
+    parser.add_argument("--flush-sec", type=float, default=3.0, help="SQLite 批量事务落盘间隔秒数（默认 3.0s，极大降低硬盘 I/O）")
     parser.add_argument("--selftest", action="store_true", help="运行离线格式与官方回测引擎兼容性自检")
     args = parser.parse_args()
 
@@ -825,6 +931,8 @@ def main():
         compact=not args.full,
         book_top_n=args.top_levels,
         book_min_interval_ms=args.book_interval_ms,
+        spot_mode=args.spot_stream,
+        flush_interval_s=args.flush_sec,
     )
     signal.signal(signal.SIGTERM, lambda *_: recorder.stop_event.set())
     recorder.run(duration_seconds=args.duration)
