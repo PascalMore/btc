@@ -24,7 +24,7 @@ class PaperHistory:
         except sqlite3.DatabaseError:
             pass
         self.db.execute('PRAGMA journal_mode=WAL')
-        self.db.execute('PRAGMA synchronous=FULL')
+        self.db.execute('PRAGMA synchronous=NORMAL')
         self.db.executescript('''
             CREATE TABLE IF NOT EXISTS sessions(
               id TEXT PRIMARY KEY, started_ms INTEGER NOT NULL, ended_ms INTEGER, status TEXT NOT NULL);
@@ -54,6 +54,8 @@ class PaperHistory:
         self._last_market_key = {}
         self._last_market_stamp = {}
         self._last_prune_ms = 0
+        self._prune_running = False
+        self._prune_lock = threading.Lock()
 
     @staticmethod
     def _sanitize_row(row):
@@ -156,18 +158,21 @@ class PaperHistory:
                 for row in batch:yield json.loads(row[0])
         finally:conn.close()
 
-    def _delete_rowids(self, table, rowids, batch_size=500):
+    def _delete_rowids(self, table, rowids, batch_size=500, yield_ms=0.0):
         deleted = 0
         chunk_size = min(int(batch_size), 500)
+        pause = max(0.0, float(yield_ms) / 1000.0)
         for i in range(0, len(rowids), chunk_size):
             chunk = rowids[i:i + chunk_size]
             marks = ','.join('?' * len(chunk))
             with self.lock, self.db:
                 cur = self.db.execute(f'DELETE FROM {table} WHERE rowid IN ({marks})', chunk)
                 deleted += cur.rowcount if cur.rowcount and cur.rowcount > 0 else len(chunk)
+            if pause and i + chunk_size < len(rowids):
+                time.sleep(pause)
         return deleted
 
-    def prune_history(self, keep_sessions=10, running_window_ms=7200000, compact_running=True, batch_size=2000):
+    def prune_history(self, keep_sessions=10, running_window_ms=7200000, compact_running=True, batch_size=2000, yield_ms=0.0):
         now_ms = int(time.time() * 1000)
         total_deleted = {'sessions': 0, 'states': 0, 'market_frames': 0, 'events': 0, 'trades': 0, 'profiles': 0}
         with self.lock:
@@ -195,7 +200,7 @@ class PaperHistory:
                 with self.lock:
                     rids = [r[0] for r in self.db.execute(f'SELECT rowid FROM {tbl} WHERE session=?', (sid,)).fetchall()]
                 if rids:
-                    total_deleted[tbl] += self._delete_rowids(tbl, rids, batch_size=batch_size)
+                    total_deleted[tbl] += self._delete_rowids(tbl, rids, batch_size=batch_size, yield_ms=yield_ms)
             with self.lock, self.db:
                 cur = self.db.execute('DELETE FROM sessions WHERE id=?', (sid,))
                 total_deleted['sessions'] += cur.rowcount if cur.rowcount > 0 else 0
@@ -210,7 +215,7 @@ class PaperHistory:
                 all_st = [r[0] for r in self.db.execute('SELECT rowid FROM states WHERE session=?', (sid,)).fetchall()]
             del_st = [rid for rid in all_st if rid not in keep_st]
             if del_st:
-                total_deleted['states'] += self._delete_rowids('states', del_st, batch_size=batch_size)
+                total_deleted['states'] += self._delete_rowids('states', del_st, batch_size=batch_size, yield_ms=yield_ms)
 
             with self.lock:
                 bounds = self.db.execute('SELECT min(stamp), max(stamp) FROM market_frames WHERE session=?', (sid,)).fetchone()
@@ -221,14 +226,14 @@ class PaperHistory:
                         (sid, bounds[0], bounds[1]),
                     ).fetchall()]
             if del_mf:
-                total_deleted['market_frames'] += self._delete_rowids('market_frames', del_mf, batch_size=batch_size)
+                total_deleted['market_frames'] += self._delete_rowids('market_frames', del_mf, batch_size=batch_size, yield_ms=yield_ms)
 
             with self.lock:
                 del_ev = [r[0] for r in self.db.execute(
                     "SELECT rowid FROM events WHERE session=? AND kind='diagnostic'", (sid,),
                 ).fetchall()]
             if del_ev:
-                total_deleted['events'] += self._delete_rowids('events', del_ev, batch_size=batch_size)
+                total_deleted['events'] += self._delete_rowids('events', del_ev, batch_size=batch_size, yield_ms=yield_ms)
 
         if compact_running:
             for sid in running_ids:
@@ -251,10 +256,10 @@ class PaperHistory:
                         'SELECT rowid FROM states WHERE session=? AND stamp<?', (sid, cutoff),
                     ).fetchall()]
                 if del_mf:
-                    total_deleted['market_frames'] += self._delete_rowids('market_frames', del_mf, batch_size=batch_size)
+                    total_deleted['market_frames'] += self._delete_rowids('market_frames', del_mf, batch_size=batch_size, yield_ms=yield_ms)
                 del_st = [rid for rid in old_st if rid not in keep_old_st]
                 if del_st:
-                    total_deleted['states'] += self._delete_rowids('states', del_st, batch_size=batch_size)
+                    total_deleted['states'] += self._delete_rowids('states', del_st, batch_size=batch_size, yield_ms=yield_ms)
 
         if any(total_deleted.values()):
             try:
@@ -325,10 +330,19 @@ class PaperHistory:
                 self._last_row_stamp[key] = stamp
         if stamp - self._last_prune_ms >= 600000:
             self._last_prune_ms = stamp
-            try:
-                self.prune_history(compact_running=True)
-            except sqlite3.DatabaseError:
-                pass
+            with self._prune_lock:
+                if self._prune_running:
+                    return
+                self._prune_running = True
+            def _bg_prune():
+                try:
+                    self.prune_history(compact_running=True, batch_size=250, yield_ms=10.0)
+                except sqlite3.DatabaseError:
+                    pass
+                finally:
+                    with self._prune_lock:
+                        self._prune_running = False
+            threading.Thread(target=_bg_prune, name='PaperHistory-prune', daemon=True).start()
 
     def flush(self):
         with self.lock:self.db.commit()

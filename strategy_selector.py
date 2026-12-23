@@ -47,7 +47,8 @@ class StrategySelector:
         self.window.transient(parent.winfo_toplevel())
         self.window.geometry('880x650')
         self.window.minsize(660, 460)
-        self.window.configure(bg='#edf2f7')
+        from quant_ui import banner
+        banner(self.window,title)
         self.window.protocol('WM_DELETE_WINDOW', self.close)
         style = ttk.Style(self.window)
         style.configure('StrategyFilter.TButton', padding=(10, 7))
@@ -70,8 +71,8 @@ class StrategySelector:
         self.search.trace_add('write', lambda *_: self.render_rows())
         box = ttk.Frame(self.window, padding=(14, 0, 14, 0))
         box.pack(fill='both', expand=True)
-        self.canvas = tk.Canvas(box, bg='#edf2f7', highlightthickness=1,
-                                highlightbackground='#cbd5e1', takefocus=False)
+        self.canvas = tk.Canvas(box, bg='#091828', highlightthickness=1,
+                                highlightbackground='#2b4a68', takefocus=False)
         scroll = ttk.Scrollbar(box, orient='vertical', command=self.canvas.yview)
         self.canvas.configure(yscrollcommand=scroll.set)
         scroll.pack(side='right', fill='y')
@@ -133,8 +134,8 @@ class StrategySelector:
                 button = tk.Button(bar, text=f'{value}({count})', relief='flat', borderwidth=0,
                                    padx=10, pady=8, cursor='hand2',
                                    font=('Microsoft YaHei UI', 10),
-                                   bg='#2563eb' if value == current else '#e8eef6',
-                                   fg='white' if value == current else '#24364b',
+                                   bg='#2563eb' if value == current else '#112941',
+                                   fg='white' if value == current else '#cde2fa',
                                    command=lambda v=value, fn=setter: fn(v))
                 button.grid(row=index // 6, column=1 + index % 6, sticky='ew', padx=2, pady=2)
                 bar.columnconfigure(1 + index % 6, weight=1)

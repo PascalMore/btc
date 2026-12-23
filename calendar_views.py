@@ -36,8 +36,11 @@ class ProfitCalendar(ttk.Frame):
                    command=self.latest).pack(side='left', padx=5)
         self.total_label = ttk.Label(bar, textvariable=self.total, font=('Microsoft YaHei UI', 9, 'bold'))
         self.total_label.pack(side='right')
-        self.canvas = Canvas(self, width=350, height=200, highlightthickness=0, bg='#ffffff')
+        self.canvas = Canvas(self, width=350, height=200, highlightthickness=0, bg='#091828')
+        self.scroll = ttk.Scrollbar(self,orient='vertical',command=self.canvas.yview)
+        self.canvas.configure(yscrollcommand=self.scroll.set)
         self.canvas.pack(fill='both', expand=True)
+        self.canvas.bind('<MouseWheel>',lambda e:self.canvas.yview_scroll(-20 if e.delta>0 else 20,'units'))
         self.canvas.bind('<Configure>', self.schedule)
         self.canvas.bind('<Button-1>', self.click)
         self.canvas.bind('<Motion>', self.hover)
@@ -60,7 +63,7 @@ class ProfitCalendar(ttk.Frame):
         values = [v for v in amounts if isinstance(v, (float, int)) and math.isfinite(v)]
         net = sum(values)
         self.total.set(f'月净收益 {net:+.2f} U' if values else '暂无收益数据')
-        self.total_label.configure(foreground='#087456' if net > 0 else '#be3147' if net < 0 else '#64748b')
+        self.total_label.configure(foreground='#41efbf' if net > 0 else '#ff7188' if net < 0 else '#96aec9')
         self.cells.clear()
         self.schedule()
 
@@ -120,11 +123,16 @@ class ProfitCalendar(ttk.Frame):
         self.cells.clear()
         weeks = calendar.Calendar(firstweekday=0).monthdayscalendar(self.month.year, self.month.month)
         self.col_width = cw = w/7
-        self.row_height = rh = h/(len(weeks)+1)
-        font = ('Microsoft YaHei UI', -max(9, min(13, int(rh*.4))))
+        rows=len(weeks)+1
+        self.row_height = rh = max(20,h/rows)
+        c.configure(scrollregion=(0,0,w,rh*rows),yscrollincrement=1)
+        if h<20*rows:
+            if not self.scroll.winfo_manager():self.scroll.pack(side='right',fill='y',before=c)
+        elif self.scroll.winfo_manager():self.scroll.pack_forget()
+        font = ('Microsoft YaHei UI', -max(9, min(16, int(rh*.39))))
         for i, title in enumerate('一二三四五六日'):
             c.create_text((i+.5)*cw, rh/2, text='周'+title, font=font,
-                          fill='#2563eb' if i >= 5 else '#475569')
+                          fill='#389eff' if i >= 5 else '#c6d8eb')
         for row, week in enumerate(weeks):
             for col, number in enumerate(week):
                 if not number:
@@ -132,28 +140,28 @@ class ProfitCalendar(ttk.Frame):
                 day = self.month.replace(day=number).isoformat()
                 info = self.days.get(day)
                 x, y = col*cw, (row+1)*rh
-                bg, fg = '#f5f7fa', '#94a3b8'
+                bg, fg = '#0c1c2e', '#b7cbe2'
                 amount = ''
                 if info is not None:
                     self.cells[row, col] = day
                     net = info.get('known_net_profit')
-                    fg = '#475569'
-                    bg = '#e8eef5'
+                    fg = '#c6d8eb'
+                    bg = '#142a41'
                     amount = '—'
                     if isinstance(net, (int,float)) and math.isfinite(net):
                         if net > 0:
-                            bg, fg = '#d8f5e9', '#056146'
+                            bg, fg = '#0e3736', '#61f5c6'
                         elif net < 0:
-                            bg, fg = '#ffe3e7', '#b42340'
+                            bg, fg = '#402331', '#ff8393'
                         amount = f'{net:+.2f}' if net else '0.00'
                 active = self.selected == day
                 c.create_rectangle(x+1, y+1, x+cw-2, y+rh-2, fill=bg,
-                                   outline='#2563eb' if active else '', width=2 if active else 0)
-                compact = rh < 28
+                                   outline='#389eff' if active else '#27465b', width=3 if active else 1)
+                compact = rh < 26 and cw >= 52
                 c.create_text(x+cw/2 if not compact else x+4, y+rh*(.50 if compact else .26),
                               text=str(number), font=font, anchor='w' if compact else 'center', fill=fg)
                 if amount:
-                    size = max(8, min(15, int((cw-(22 if compact else 6))/(.63*len(amount))), int(rh*.4)))
+                    size = max(8, min(17, int((cw-(22 if compact else 6))/(.63*len(amount))), int(rh*.4)))
                     c.create_text(x+cw-4 if compact else x+cw/2, y+rh*(.5 if compact else .69),
                                   text=amount, anchor='e' if compact else 'center',
                                   font=('Consolas', -size, 'bold'), fill=fg)

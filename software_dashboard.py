@@ -11,6 +11,7 @@ import threading
 import time
 from collections import deque
 from calendar_views import ProfitCalendar
+import quant_ui as ui
 
 
 def _number(value):
@@ -19,7 +20,7 @@ def _number(value):
 
 class PerformanceBoard:
     """Strategy selection on the left, daily account and fills on the right."""
-    def __init__(self, parent, tk, ttk, on_open=None, mode='history', on_select=None):
+    def __init__(self, parent, tk, ttk, on_open=None, mode='history', on_select=None, period=None):
         self.tk, self.ttk, self.on_open, self.mode = tk, ttk, on_open, mode
         self.on_select = on_select
         self.on_day = None
@@ -33,10 +34,18 @@ class PerformanceBoard:
         self.frame = ttk.Frame(parent, padding=6)
         self.frame.columnconfigure(0, weight=1)
         self.frame.rowconfigure(1, weight=1)
+        self.show_metrics = None
+        if mode=='history':
+            stats=ttk.Frame(self.frame)
+            stats.grid(row=0,column=0,sticky='ew')
+            self.show_metrics=ui.metric_strip(stats)
         top = ttk.Frame(self.frame)
-        top.grid(row=0, column=0, sticky='ew', pady=(0, 6))
+        top.grid(row=2, column=0, sticky='ew', pady=(7, 0))
         self.series = tk.StringVar(value='全部系列')
         if mode == 'history':
+            ttk.Label(top,text='汇总日期').pack(side='left')
+            self.period_picker=ttk.Combobox(top,textvariable=period,values=['全部'],state='readonly',width=12)
+            self.period_picker.pack(side='left',padx=(6,14))
             ttk.Label(top, text='系列').pack(side='left')
             picker = ttk.Combobox(top, textvariable=self.series,
                 values=['全部系列'], state='readonly', width=11)
@@ -53,7 +62,7 @@ class PerformanceBoard:
         picker.pack(side='left', padx=(0, 10))
         picker.bind('<<ComboboxSelected>>', lambda event: self._render())
         self.info = tk.StringVar(value='选择策略查看收益日历')
-        ttk.Label(top, textvariable=self.info).pack(side='left', fill='x', expand=True)
+        ttk.Label(top, textvariable=self.info, width=1,style='Muted.TLabel').pack(side='left', fill='x', expand=True)
         self.split = ttk.Panedwindow(self.frame, orient='horizontal')
         self.split.grid(row=1, column=0, sticky='nsew')
         listing = ttk.Frame(self.split)
@@ -62,29 +71,41 @@ class PerformanceBoard:
         self.split.add(detail, weight=2)
         listing.rowconfigure(0, weight=1);listing.columnconfigure(0, weight=1)
         style = ttk.Style(self.frame)
-        style.configure('Dashboard.Treeview', background='#ffffff', fieldbackground='#ffffff', foreground='#172033', rowheight=28)
-        style.configure('Dashboard.Treeview.Heading', foreground='#172033', font=('Microsoft YaHei UI', 9, 'bold'))
-        style.map('Dashboard.Treeview', background=[('selected','#dbeafe')], foreground=[('selected','#172033')])
-        specs = [('rank','排名',48),('name','策略名称',225),('pnl','净收益(U)' if mode=='history' else '总盈亏(U)',100),('rate','胜率',65),('closed','平仓',60)]
+        style.configure('Dashboard.Treeview',background=ui.CARD,fieldbackground=ui.CARD,
+                        foreground=ui.TEXT,rowheight=37 if self.frame.winfo_screenheight()>=900 else 30)
+        style.map('Dashboard.Treeview',background=[('selected','#123a69')],foreground=[('selected',ui.TEXT)])
+        specs = [('rank','排名',48),('name','策略名称',195),('pnl','净收益(U)' if mode=='history' else '总盈亏(U)',100),('rate','胜率',65),('closed','平仓',60)]
         if mode == 'history':
-            specs += [('drawdown','回撤(U)',85),('progress','进度',85)]
+            specs += [('drawdown','回撤(U)',85),('progress','进度',94)]
         else:
             specs += [('floating','浮盈亏(U)',95),('position','持仓',100),('risk','入场状态',100),('budget','可投入(U)',95)]
         self.tree = self._table(listing, specs)
         self.tree.bind('<<TreeviewSelect>>', self._selected)
+        if mode=='history':
+            for key,kind in [('pnl','净收益'),('rate','胜率'),('drawdown','回撤')]:
+                self.tree.heading(key,command=lambda value=kind:(self.sort.set(value),self._render()))
         self.tree.bind('<Double-1>', self._open)
         detail.columnconfigure(0, weight=1)
         detail.rowconfigure(1, weight=3)
         self.detail_title = tk.StringVar(value='选择左侧策略')
-        ttk.Label(detail, textvariable=self.detail_title, font=('Microsoft YaHei UI', 10, 'bold')).grid(
-            row=0, column=0, sticky='w')
+        titlebar=ttk.Frame(detail)
+        titlebar.grid(row=0,column=0,sticky='ew',pady=(0,5))
+        ttk.Label(titlebar,text='▦  收益日历',font=ui.font(17,True)).pack(side='left')
+        ttk.Label(titlebar,textvariable=self.detail_title,width=1,anchor='e',style='Muted.TLabel').pack(side='right',fill='x',expand=True,padx=8)
         self.calendar = ProfitCalendar(detail, self._calendar_selected)
         self.calendar.grid(row=1, column=0, sticky='nsew')
         self.day_note = tk.StringVar(value='选择有数据的日期查看成交')
         self.note_label = ttk.Label(detail, textvariable=self.day_note, justify='left',
                                     font=('Microsoft YaHei UI', 9), wraplength=400)
         self.note_label.grid(row=2, column=0, sticky='ew', pady=4)
-        detail.bind('<Configure>', lambda event: self.note_label.configure(wraplength=max(180,event.width-16)))
+        def size_detail(event):
+            self.note_label.configure(wraplength=max(180,event.width-16))
+            if mode=='history':
+                if event.height<250:self.note_label.grid_remove()
+                else:self.note_label.grid()
+                if event.height<220:titlebar.grid_remove()
+                else:titlebar.grid()
+        detail.bind('<Configure>',size_detail)
         if mode == 'paper':
             detail.rowconfigure(3, weight=1)
             trade_host = ttk.Frame(detail)
@@ -98,7 +119,7 @@ class PerformanceBoard:
 
     def _place_sash(self, event):
         if event.widget == self.split and self.split.winfo_width() > 500:
-            self.split.sashpos(0, int(self.split.winfo_width()*.57))
+            self.split.sashpos(0, int(self.split.winfo_width()*(.635 if self.mode=='history' else .57)))
             self.split.unbind('<Map>')
 
     def _table(self, parent, specs):
@@ -109,7 +130,7 @@ class PerformanceBoard:
         vertical=self.ttk.Scrollbar(parent,orient='vertical',command=tree.yview);vertical.grid(row=0,column=1,sticky='ns')
         horizontal=self.ttk.Scrollbar(parent,orient='horizontal',command=tree.xview);horizontal.grid(row=1,column=0,sticky='ew')
         tree.configure(yscrollcommand=vertical.set,xscrollcommand=horizontal.set)
-        for tag,color in [('positive','#059669'),('negative','#e11d48'),('locked','#c62828')]:tree.tag_configure(tag,foreground=color)
+        for tag,color in [('positive','#45edbf'),('negative','#ff7e92'),('locked','#ff7188')]:tree.tag_configure(tag,foreground=color)
         return tree
 
     @staticmethod
@@ -144,10 +165,15 @@ class PerformanceBoard:
             return value if _number(value) else float('-inf')
         rows=[row for row in self.rows.values() if self.mode!='history' or series=='全部系列' or self._series(row['strategy'])==series]
         names={row['strategy'] for row in rows}
+        selected=self.tree.selection()
+        selected_id=selected[0] if selected else None
+        selected_changed=False
         for iid in self.tree.get_children():
             if iid not in names:
                 self.tree.delete(iid)
                 self._displayed.pop(iid, None)
+                if iid==selected_id:
+                    selected_changed=True
         rows.sort(key=key, reverse=True)
         for index,row in enumerate(rows):
             name=row['strategy'];pnl=row.get('known_net_profit');rate=row.get('win_rate')
@@ -158,6 +184,8 @@ class PerformanceBoard:
             previous = self._displayed.get(name)
             if previous == values:
                 continue
+            if name==selected_id or previous is None:
+                selected_changed=True
             tags = (tag,) if tag else ()
             if previous is None:
                 self.tree.insert('', index, iid=name, values=values, tags=tags)
@@ -169,12 +197,15 @@ class PerformanceBoard:
             self.tree.set_children('', *order)
         if not self.tree.selection() and order:
             self.tree.selection_set(order[0])
-        self._selected()
+            selected_changed=True
+        if self.mode=='history' or selected_changed or self.tree.selection()!=selected or self.detail_strategy is None:
+            self._selected()
 
     def _selected(self,event=None):
         selected=self.tree.selection()
         if event is not None and selected and selected[0]==self.detail_strategy:
             return
+        if self.show_metrics:self.show_metrics(self.rows.get(selected[0]) if selected else None)
         if selected:
             if self.on_select:self.on_select(selected[0])
             else:self.update_days(selected[0],self.rows.get(selected[0],{}).get('daily_rows',[]))
@@ -207,7 +238,6 @@ class PerformanceBoard:
             return
         risk=row.get('risk_status','正常');note=row.get('note','')
         if row.get('risk_note'):note+='｜'+row['risk_note']
-        if row.get('uncertain_rounds'):note+='｜不确定 %s 局'%row['uncertain_rounds']
         if row.get('liquidation_time'):note+='｜触发 %s，亏损 %s U'%(row['liquidation_time'],self._fmt(row.get('liquidation_loss')))
         self.day_note.set(
             f"{row['day']}  净收益 {self._fmt(row.get('known_net_profit'), True)} U  "
@@ -265,10 +295,8 @@ def make_live_panel(Base, PaperSession, timezone):
             self._paper_loop_costs=deque(maxlen=600)
             self._paper_loop_peak=0.0
             super().__init__(*args, **kwargs)
-            self.choose_button=self.tk.Button(self.strategy_controls,text='选择策略',command=self.open_strategy_selector,
-                relief='flat',padx=14,pady=6)
-            self.choose_button.pack(side='left',padx=(0,8))
-            self.tk.Button(self.strategy_controls,text='实时看盘',command=self.open_board,relief='flat',padx=10,pady=5).pack(side='left')
+            self.choose_button=ui.button(self.strategy_controls,'选择策略',self.open_strategy_selector)
+            ui.button(self.strategy_controls,'实时看盘',self.open_board)
             self._store_path=Path(self.cb['report_path']()).parent/'live_watch.sqlite'
             self.refresh_profiles()
             self._paper_thread=threading.Thread(target=self._paper_loop,name='BTC-paper-low-priority',daemon=True)
@@ -283,7 +311,7 @@ def make_live_panel(Base, PaperSession, timezone):
                 return True
             except Exception as error:
                 self.store=None
-                from tkinter import messagebox
+                from quant_ui import dialogs as messagebox
                 messagebox.showerror('模拟记录不可用','无法打开模拟账本：%s。真实盘不受影响。'%error)
                 return False
 
@@ -317,12 +345,13 @@ def make_live_panel(Base, PaperSession, timezone):
         def open_board(self):
             if not self.parent.winfo_ismapped() or not self._ensure_store():return
             if self.board_window is None or not self.board_window.winfo_exists():
-                from tkinter import messagebox
+                from quant_ui import dialogs as messagebox
                 try:self._board_lease=AccountExecutionLease('paper-view:'+str(self.store.path.resolve()))
                 except RuntimeError:
                     messagebox.showinfo('实时看盘已打开','已有实时看盘窗口，不能重复打开。');return
                 self.board_window=self.tk.Toplevel(self.parent)
                 self.board_window.title('实时模拟看盘｜完整会话记录')
+                ui.dark_window(self.board_window)
                 self.board_window.geometry('1380x850');self.board_window.minsize(1000,650)
                 self.board_window.protocol('WM_DELETE_WINDOW',self.hide_board)
                 controls=self.ttk.Frame(self.board_window,padding=6);controls.pack(fill='x')
@@ -426,7 +455,7 @@ def make_live_panel(Base, PaperSession, timezone):
             if not self.locked:
                 self.refresh_profiles()
                 if not self.chosen:
-                    from tkinter import messagebox
+                    from quant_ui import dialogs as messagebox
                     messagebox.showinfo('未选择策略','请先在“选择策略”窗口中勾选需要运行的策略。')
                     self.open_strategy_selector();return
                 if self.selector is not None and self.selector.exists():self.selector.close()
@@ -442,7 +471,7 @@ def make_live_panel(Base, PaperSession, timezone):
                     if self._paper_lease:self._paper_lease.release()
                     self._paper_lease=AccountExecutionLease('paper:'+str(self.cb['risk_path']()))
                 except RuntimeError:
-                    from tkinter import messagebox
+                    from quant_ui import dialogs as messagebox
                     messagebox.showerror('实时模拟进程冲突','同一模拟账本已有运行进程，不能重复启动。');return
                 try:
                     super().start()
@@ -548,7 +577,7 @@ def make_live_panel(Base, PaperSession, timezone):
                             if elapsed_ms>slowest_ms:slowest_name,slowest_ms=name,elapsed_ms
                         self.last_paper_metrics=dict(strategy_count=len(self.accounts),
                             compute_ms=(time.perf_counter()-started)*1000,
-                            source_lag_ms=max(0,int(time.time()*1000)-snapshot['now_ms']),
+                            source_lag_ms=max(0,(time.monotonic_ns()-snapshot['_mono_ns'])//1_000_000 if '_mono_ns' in snapshot else int(time.time()*1000)-snapshot['now_ms']),
                             slowest_strategy=slowest_name,slowest_ms=slowest_ms,
                             aligned_to_real=snapshot.get('_clock_source')=='real')
                         self._persist_frame(snapshot['now_ms'])
@@ -607,21 +636,37 @@ def make_live_panel(Base, PaperSession, timezone):
             if not self.board_window or not self.board_window.winfo_exists() or not self.board_window.winfo_ismapped():return
             now=time.monotonic()
             if not force and now-self.last_board_refresh<1:return
+            if not force:
+                acquired=self.store.lock.acquire(blocking=False)
+                if not acquired:
+                    return
+            else:
+                self.store.lock.acquire()
+            try:
+                rows=self.store.rows(self.view_session_id)
+                low,high=self.store.bounds(self.view_session_id)
+                metrics=self.store.performance(self.view_session_id)
+            finally:
+                self.store.lock.release()
             self.last_board_refresh=now
             self.update_session_choices()
-            rows=self.store.rows(self.view_session_id)
-            low,high=self.store.bounds(self.view_session_id)
             fmt=lambda v:datetime.fromtimestamp(v/1000,timezone).strftime('%Y-%m-%d %H:%M:%S') if v is not None else '—'
-            self.view_note.set('模拟记录：%s 至 %s｜从启动累计，运行中每秒自动更新｜记录已保存到磁盘'%(fmt(low),fmt(high)))
-            metrics=self.store.performance(self.view_session_id)
+            note='模拟记录：%s 至 %s｜从启动累计，运行中每秒自动更新｜记录已保存到磁盘'%(fmt(low),fmt(high))
             if metrics:
-                self.view_note.set(self.view_note.get()+'\n整轮P99 %.0fms｜行情落后 %.0fms｜最慢策略 %s %.0fms｜%s'%(
+                note+='\n整轮P99 %.0fms｜行情落后 %.0fms｜最慢策略 %s %.0fms｜%s'%(
                     metrics.get('recent_loop_p99_ms',0),metrics.get('source_lag_ms',0),
                     metrics.get('slowest_strategy','—'),metrics.get('slowest_ms',0),
-                    '处理落后，成交仍按过期规则过滤' if metrics.get('source_lag_ms',0)>1000 else '当前处理未落后1秒'))
-            if getattr(self, '_rendered_session', None) != self.view_session_id:
+                    '处理落后，成交仍按过期规则过滤' if metrics.get('source_lag_ms',0)>1000 else '当前处理未落后1秒')
+            session_changed=getattr(self, '_rendered_session', None) != self.view_session_id
+            if note != self.view_note.get():
+                self.view_note.set(note)
+            if session_changed:
                 self.board.detail_strategy = self.board._trade_key = None
                 self._rendered_session = self.view_session_id
+            render_key=(self.view_session_id, rows, note)
+            if not force and not session_changed and render_key == getattr(self, '_last_board_key', None):
+                return
+            self._last_board_key=render_key
             self.board.update(rows,'%d个策略｜从模拟开始累计｜独立模拟成交'%len(rows))
 
         def end_session(self):
@@ -642,7 +687,7 @@ def make_live_panel(Base, PaperSession, timezone):
                 self.live_status.set('本次模拟已结束；完整看盘记录仍可按策略和日期查看')
                 self.account_text.set('已保存：'+str(self.store.path))
                 self.refresh_profiles()
-                self.draw_chart()
+                self.draw_chart(force=True)
             self.refresh_board(force=True)
 
         def close(self):
