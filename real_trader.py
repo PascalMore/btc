@@ -790,8 +790,8 @@ class RealLedger:
 
 
 class RealTradingPanel:
-    BG, CARD, BORDER, TEXT, MUTED = "#0b1220", "#111c2d", "#1e293b", "#f1f5f9", "#94a3b8"
-    GREEN, RED, ACCENT = "#10b981", "#f43f5e", "#38bdf8"
+    BG, CARD, BORDER, TEXT, MUTED = "#040e1b", "#091828", "#2b4a68", "#f1f6ff", "#96aec9"
+    GREEN, RED, ACCENT = "#41efbf", "#ff7188", "#0ae8f3"
 
     def __init__(self, parent, tk, ttk, callbacks):
         self.parent, self.tk, self.ttk, self.cb = parent, tk, ttk, callbacks
@@ -864,52 +864,52 @@ class RealTradingPanel:
 
     def build(self):
         tk, ttk = self.tk, self.ttk
-        self.parent.configure(bg=self.BG)
-        header = tk.Frame(self.parent, bg=self.BG, padx=22, pady=14);header.pack(fill="x")
-        self.label(header, "真实交易盘", size=23, bold=True, side="left")
-        self.status = tk.StringVar(value="锁定 · 尚未验证账户")
-        self.label(header, variable=self.status, size=11, color=self.RED, side="right")
-
-        control = tk.Frame(self.parent, bg=self.CARD, highlightthickness=1, highlightbackground=self.BORDER, padx=16, pady=11);control.pack(fill="x", padx=22, pady=(0, 10))
-        self.strategy_var = tk.StringVar()
-        self.strategy_box = ttk.Combobox(control, textvariable=self.strategy_var, state="readonly", width=30, height=10)
-        self.strategy_box.pack(side="left", padx=(0, 8))
-        for text, command in (("凭据设置", self.credentials_dialog), ("验证账户", self.test_connection),
-                              ("检查授权", self.check_approvals), ("执行授权", self.execute_approvals)):
-            ttk.Button(control, text=text, command=command).pack(side="left", padx=3)
-        self.start_btn = tk.Button(control, text="▶ 开始真实交易", command=self.start, bg=self.GREEN, fg="#04140f", relief="flat", cursor="hand2",
-                                   font=("Microsoft YaHei UI", 10, "bold"), padx=14, pady=7);self.start_btn.pack(side="right", padx=4)
-        self.stop_btn = tk.Button(control, text="安全停止", command=self.stop, state="disabled", bg="#f59e0b", fg="#1a1104",
-                                  relief="flat", cursor="hand2", font=("Microsoft YaHei UI", 10, "bold"), padx=12, pady=7);self.stop_btn.pack(side="right", padx=4)
-        self.kill_btn = tk.Button(control, text="紧急撤单", command=self.emergency_stop, bg=self.RED, fg="white", relief="flat", cursor="hand2",
-                                  font=("Microsoft YaHei UI", 10, "bold"), padx=12, pady=7);self.kill_btn.pack(side="right", padx=4)
-
-        warmup_card = tk.Frame(self.parent, bg=self.CARD, highlightthickness=1, highlightbackground=self.BORDER, padx=16, pady=9);warmup_card.pack(fill="x", padx=22, pady=(0, 10))
-        self.warmup_announced = False
-        self.warmup_var = tk.StringVar(value="等待开始 · 启动后自动预热 180 秒（3分钟）")
-        self.warmup_label = self.label(warmup_card, variable=self.warmup_var, size=10, color=self.MUTED, bold=True, side="left")
-        self.warmup_pct = tk.StringVar(value="0%")
-        self.label(warmup_card, variable=self.warmup_pct, size=10, color=self.MUTED, side="right", padx=(8, 0))
-        self.warmup_bar = ttk.Progressbar(warmup_card, style="Real.Horizontal.TProgressbar", orient="horizontal", length=280, mode="determinate", maximum=100)
-        self.warmup_bar.pack(side="right", padx=(12, 0))
-
-        body = tk.Frame(self.parent, bg=self.BG);body.pack(fill="both", expand=True, padx=22, pady=(0, 16))
-        body.columnconfigure(0, weight=1);body.columnconfigure(1, weight=2);body.rowconfigure(0, weight=1)
-        info = tk.Frame(body, bg=self.CARD, highlightthickness=1, highlightbackground="#3b1d2a", padx=18, pady=15);info.grid(row=0, column=0, sticky="nsew", padx=(0, 7))
-        self.label(info, "账户与硬风控", size=13, bold=True, fill="x")
-        self.account_text = tk.StringVar(value="尚未验证")
-        self.label(info, variable=self.account_text, size=11, fill="x", pady=(10, 8))
-        self.risk_text = tk.StringVar()
-        self.label(info, variable=self.risk_text, size=11, color=self.MUTED, fill="x")
-        self.credential_text = tk.StringVar()
-        self.label(info, variable=self.credential_text, size=10, color=self.MUTED, fill="x", pady=(12, 0))
-        self.label(info, text="完整日志：%s" % self.audit.folder, size=9, color=self.MUTED, fill="x", pady=(8, 0))
-
-        logs = tk.Frame(body, bg=self.CARD, highlightthickness=1, highlightbackground=self.BORDER, padx=16, pady=13);logs.grid(row=0, column=1, sticky="nsew", padx=(7, 0))
-        self.label(logs, "真实盘事件记录", size=13, bold=True, fill="x")
-        self.log = tk.Listbox(logs, bg="#08101c", fg=self.TEXT, selectbackground="#1e3a5f", borderwidth=0,
-                              highlightthickness=1, highlightbackground="#172538", font=("Microsoft YaHei UI", 10));self.log.pack(fill="both", expand=True, pady=(8, 0))
+        from quant_ui import real
+        from collections import deque
+        self.event_rows=deque(maxlen=200)
+        self.status=tk.StringVar(value='未验证账户')
+        self.strategy_var=tk.StringVar()
+        self.warmup_announced=False
+        self.account_text=tk.StringVar(value='尚未验证')
+        real(self)
         self.update_risk_text()
+
+    def refresh_lock(self):
+        from quant_ui import TEXT, DOWN, AMBER, CYAN
+        ready=self.connected and self.client is not None and self.approvals_ready
+        checking=self._start_pending or self.execution_busy or self._cancellation_busy or self._settlement_busy
+        key=(self.running,checking,ready,bool(self.strategy_var.get()))
+        if key==getattr(self,'_lock_view',None):return
+        self._lock_view=key
+        self.start_btn.configure(state='normal' if ready and key[-1] and not self.running and not checking else 'disabled')
+        if hasattr(self,'lock_status'):
+            title,color=('实盘运行中',DOWN) if self.running else ('实盘核对中',AMBER) if checking else ('实盘待启动',CYAN) if ready else ('实盘已锁定',TEXT)
+            self.lock_status.configure(text=title,fg=color)
+
+    def display_event(self,text,level,category):
+        line=datetime.now(TZ).strftime('%H:%M:%S     ')+text
+        self.event_rows.append((line,level,category))
+        if self.event_kind.get()=='全部事件':
+            self.empty.place_forget()
+            self.log.insert('end',line)
+            if self.log.size()>200:self.log.delete(0)
+            self.log.yview_moveto(1)
+        else:self.render_events()
+
+    def render_events(self):
+        selected=self.event_kind.get()
+        self.log.delete(0,'end')
+        for line,level,category in self.event_rows:
+            if (selected=='全部事件'
+                or selected=='警告与错误' and (level in ('WARNING','ERROR','CRITICAL') or re.search('失败|异常|错误|拒绝',line))
+                or selected=='账户与授权' and (category in ('account_verification','approval') or re.search('账户|凭据|授权|余额|签名|验证',line))
+                or selected=='网络与行情' and (category in ('network','market_feed') or re.search('网络|断开|行情|盘口|连接',line))
+                or selected=='下单与成交' and (category.startswith('order') or re.search('成交|下单|撤单|持仓|结算|买入|卖出',line))):
+                self.log.insert('end',line)
+        if self.log.size():
+            self.empty.place_forget()
+            self.log.yview_moveto(1)
+        else:self.empty.place(relwidth=1,relheight=1)
 
     def _sync_account_balance_text(self):
         cur = self.account_text.get()
@@ -923,9 +923,8 @@ class RealTradingPanel:
         if threading.get_ident()!=self._main_thread:
             self.messages.put(('refresh_risk',True,None));return
         self._sync_account_balance_text()
-        self.risk_text.set("单笔 ≤ %.2f U\n单局累计 ≤ %.2f U\n单日亏损停盘 %.2f U\n最大滑点 %.2f%%\n今日真实已实现 %+.4f U" %
-            (self.config["max_order_usdt"], self.config["max_round_usdt"], self.config["daily_loss_limit"],
-             self.config["slippage_bps"] / 100, self.ledger.daily_pnl()))
+        pnl=self.ledger.daily_pnl()
+        self.pnl_label.configure(text='%+.4f USDT'%pnl,fg=self.GREEN if pnl>=0 else self.RED)
 
     def refresh_profiles(self):
         names = [p["name"] for p in self.cb["profiles"]()]
@@ -941,15 +940,18 @@ class RealTradingPanel:
         except RuntimeError:
             key_state = "验证组件异常"
         account = self.config.get("predict_account", "")
-        self.credential_text.set("Predict账户：%s\nAPI Key：%s｜Privy私钥：%s" %
-            ((account[:8] + "…" + account[-6:]) if len(account) > 18 else "未设置", "已安全保存" if has_api else "未设置",
-             key_state))
+        masked=account[:8]+'…'+account[-6:] if len(account)>18 else '未设置'
+        for field,value in zip(self.credential_fields,(masked,'已安全保存' if has_api else '未设置',key_state)):
+            field.configure(text=value)
+        if not self.connected:self.account_text.set('尚未验证')
 
     def credentials_dialog(self):
-        from tkinter import messagebox
+        from quant_ui import dialogs as messagebox
         self.refresh_credential_state()
         win = self.tk.Toplevel(self.parent);win.title("真实盘凭据设置");win.resizable(False, False);win.transient(self.parent.winfo_toplevel());win.grab_set()
-        frame = self.ttk.Frame(win, padding=16);frame.pack(fill="both", expand=True)
+        from quant_ui import banner
+        banner(win,'真实盘凭据设置')
+        frame = self.ttk.Frame(win, padding=20);frame.pack(fill="both", expand=True)
         self.ttk.Label(frame, text="Predict Account公开地址").grid(row=0, column=0, sticky="w", pady=5)
         account = self.tk.StringVar(value=self.config.get("predict_account", ""));self.ttk.Entry(frame, textvariable=account, width=58).grid(row=0, column=1, pady=5)
         self.ttk.Label(frame, text="真实交易API Key").grid(row=1, column=0, sticky="w", pady=5)
@@ -987,11 +989,11 @@ class RealTradingPanel:
             except Exception as error:
                 messagebox.showerror("保存失败", str(error), parent=win);return
             api.set("");key.set("");self.refresh_credential_state();win.destroy();self.add_log("凭据已保存；请点击验证账户")
-        self.ttk.Button(frame, text="保存", command=save).grid(row=4, column=1, sticky="e")
-        self.ttk.Button(frame, text="删除全部凭据", command=lambda:self.delete_credentials(win)).grid(row=4, column=0, sticky="w")
+        self.ttk.Button(frame, text="保存", style="Accent.TButton", command=save).grid(row=4, column=1, sticky="e")
+        self.ttk.Button(frame, text="删除全部凭据", style="Danger.TButton", command=lambda:self.delete_credentials(win)).grid(row=4, column=0, sticky="w")
 
     def delete_credentials(self, win=None):
-        from tkinter import messagebox
+        from quant_ui import dialogs as messagebox
         if not messagebox.askyesno("删除凭据", "删除本机保存的真实交易API Key和Privy私钥？", parent=win or self.parent):return
         CredentialStore.delete(API_CREDENTIAL);CredentialStore.delete(KEY_CREDENTIAL)
         self.client=None;self.connected=False;self.approvals_ready=False;self.refresh_credential_state();self.status.set("锁定 · 凭据已删除")
@@ -1102,7 +1104,7 @@ class RealTradingPanel:
         self.worker("approval_check", lambda:(self.current_market(), self.client.approval_status(self.current_market())))
 
     def execute_approvals(self):
-        from tkinter import messagebox
+        from quant_ui import dialogs as messagebox
         if not self.connected or not self.client:self.add_log("请先验证账户");return
         if not messagebox.askyesno("执行链上授权", "将只补齐当前市场交易所缺失的授权。此操作可能消耗Privy签名钱包中的BNB。确认继续？"):return
         self.status.set("正在执行授权…")
@@ -1118,7 +1120,7 @@ class RealTradingPanel:
         except Exception:return []
 
     def start(self):
-        from tkinter import messagebox, simpledialog
+        from quant_ui import dialogs as messagebox
         if self.running or self._start_pending:return
         if self._cancellation_busy:
             messagebox.showinfo('撤单核对中','上一轮撤单核对尚未完成，完成前不能启动新交易。');return
@@ -1136,8 +1138,20 @@ class RealTradingPanel:
         if not name:return
         if not self.approvals_ready:
             messagebox.showinfo("授权未确认", "请先点击“检查授权”，确认当前市场全部授权已完成。") ;return
-        phrase=simpledialog.askstring("确认真实下单", "本次将使用真实资金。请输入：真实下单", show="●")
-        if phrase!="真实下单":return
+        client=self.client
+        account=client.predict_account
+        prompt=("同意后将使用真实资金，账户核对通过后，策略会自动下单。\n\n"
+                "策略     %s\n账户     %s…%s\n\n"
+                "单笔上限 %.2f U    ·    单局累计 %.2f U\n"
+                "单日亏损停盘 %.2f U    ·    最大滑点 %.2f%%" %
+                (name,account[:8],account[-6:],self.config['max_order_usdt'],self.config['max_round_usdt'],
+                 self.config['daily_loss_limit'],self.config['slippage_bps']/100))
+        if not messagebox.askyesno("确认真实下单",prompt,parent=self.parent,trade=True):return
+        if (self.client is not client or self.strategy_var.get()!=name or not self.connected or not self.approvals_ready
+                or self._closing.is_set() or self.running or self._start_pending or self.execution_busy
+                or self._settlement_busy or self._cancellation_busy):
+            self.add_log('确认期间账户或交易状态已变化，已取消启动。')
+            return
         if self._execution_lease and not self.running and not self.execution_busy:self._execution_lease.release()
         try:
             self._execution_lease=AccountExecutionLease(self.client.predict_account)
@@ -1154,7 +1168,7 @@ class RealTradingPanel:
             messagebox.showerror('无法启动真实执行',str(error))
 
     def _handle_start_verified(self, ok, payload):
-        from tkinter import messagebox
+        from quant_ui import dialogs as messagebox
         self._start_pending=False
         try:
             if self._start_cancelled or self._closing.is_set():
@@ -1233,7 +1247,7 @@ class RealTradingPanel:
         if not self.execution_busy and not self._cancellation_busy and self._execution_lease:self._execution_lease.release()
 
     def emergency_stop(self):
-        from tkinter import messagebox
+        from quant_ui import dialogs as messagebox
         self.stop()
         if not self.connected or not self.client:
             messagebox.showinfo("已停止", "策略已停止；账户未连接，无法请求撤单。请同时检查Predict网页。") ;return
@@ -1386,20 +1400,16 @@ class RealTradingPanel:
                 self._ui_warning_times={k:v for k,v in self._ui_warning_times.items() if now-v<30}
                 self._ui_warning_times[key]=now
         if threading.get_ident()!=self._main_thread:
-            self.messages.put(('ui_log',True,str(text)))
+            self.messages.put(('ui_log',True,(str(text),level,category)))
             return
-        self.log.insert("end",datetime.now(TZ).strftime("%H:%M:%S  ")+str(text));
-        if self.log.size()>200:self.log.delete(0)
-        self.log.yview_moveto(1)
+        self.display_event(str(text),level,category)
 
     def handle_message(self,name,ok,payload):
-        from tkinter import messagebox
+        from quant_ui import dialogs as messagebox
         if name=='start_verified':
             self._handle_start_verified(ok,payload);return
         if name=='ui_log':
-            self.log.insert('end',datetime.now(TZ).strftime('%H:%M:%S  ')+str(payload))
-            if self.log.size()>200:self.log.delete(0)
-            self.log.yview_moveto(1);return
+            self.display_event(*payload);return
         if name in ('refresh_risk','execution_done'):
             if name=='execution_done' and not self.running and not self._cancellation_busy and self._execution_lease:self._execution_lease.release()
             self.update_risk_text();return
@@ -1422,7 +1432,7 @@ class RealTradingPanel:
                 self.account_text.set("余额 %.4f U\nPredict账户 %s…%s\nPrivy签名钱包 %s…%s\n真实挂单 %d｜未结算持仓 %d" %
                     (state["balance"],state["account"][:8],state["account"][-6:],state["signer_address"][:8],state["signer_address"][-6:],len(state["open_orders"]),len(state["positions"])))
                 self.add_log("只读验证成功：余额%.4fU，挂单%d，持仓%d"%(state["balance"],len(state["open_orders"]),len(state["positions"])))
-            else:self.connected=False;self.client=None;self.status.set("锁定 · 验证失败");self.add_log(payload, level="ERROR", category="account_verification")
+            else:self.connected=False;self.client=None;self.account_text.set("尚未验证");self.status.set("锁定 · 验证失败");self.add_log(payload, level="ERROR", category="account_verification")
         elif name=="approval_check":
             if ok:
                 _,checks=payload;missing=[check.step.label for check in checks if not check.satisfied];self.approvals_ready=not missing
@@ -1510,7 +1520,9 @@ class RealTradingPanel:
         if not self.execution_busy:self.settle_expired_real_positions(snapshot)
 
     def tick(self):
-        try:self._tick_body()
+        try:
+            self._tick_body()
+            self.refresh_lock()
         except Exception as error:
             key=(type(error).__name__,str(error)[:200])
             if key!=self._last_display_error:

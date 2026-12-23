@@ -37,6 +37,10 @@ PREDICT_WS = "wss://ws.predict.fun/ws"
 SPOT_WS = "wss://data-stream.binance.vision/ws/btcusdt@trade"
 LIVE_PREDICT_API_KEY = ""  # 请在本地 config.py 或环境变量 PREDICT_API_KEY 中配置，切勿硬编码提交到 GitHub
 
+_STITCH_LOCK = threading.Lock()
+_STITCH_CACHE = {}
+_STITCH_INFLIGHT = set()
+
 
 def finite(value):
     try:
@@ -53,6 +57,13 @@ def epoch(value):
     if isinstance(value, (int, float)):
         return float(value) / 1000 if value > 1e11 else float(value)
     return datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp()
+
+
+def snapshot_age_ms(snapshot):
+    mono_ns = snapshot.get("_mono_ns") if isinstance(snapshot, dict) else None
+    if mono_ns is not None:
+        return max(0, (time.monotonic_ns() - int(mono_ns)) // 1_000_000)
+    return max(0, int(time.time() * 1000) - int(snapshot["now_ms"]))
 
 
 def local(ts):
@@ -182,8 +193,89 @@ class LiveFeed:
         self.reference_events = deque(maxlen=12000)
         self.spot_events = deque(maxlen=40000)
         self.book_events = deque(maxlen=3000)
+        self._ref_ver = 0
+        self._spot_ver = 0
+        self._book_ver = 0
+        self._ref_cache = None
+        self._spot_cache = None
+        self._book_cache = None
+        self._ref_max_t = -1
+        self._ref_max_recv = -1
+        self._spot_max_t = -1
+        self._spot_max_recv = -1
+        self._book_max_t = -1
         self.book_sequence = 0
+        self._clock_offset_ms = 0
+        self._clock_synced = False
+        self._clock_last_sync = 0.0
+        self._clock_last_wall_ms = int(time.time() * 1000)
+        self._clock_last_mono_ms = time.monotonic_ns() // 1_000_000
+        self._clock_reported_offset = None
         self.transport_epoch=time.monotonic_ns()
+
+    def _now_ms(self):
+        with self.lock:
+            wall_ms = int(time.time() * 1000)
+            mono_ms = time.monotonic_ns() // 1_000_000
+            jump = (wall_ms - self._clock_last_wall_ms) - (mono_ms - self._clock_last_mono_ms)
+            if abs(jump) >= 500:
+                self._clock_offset_ms -= jump
+                self._clock_last_sync = 0.0
+                self._ref_cache = self._spot_cache = self._book_cache = None
+            self._clock_last_wall_ms = wall_ms
+            self._clock_last_mono_ms = mono_ms
+            return wall_ms + self._clock_offset_ms
+
+    def _apply_clock_offset(self, offset_ms, synced=False):
+        if abs(int(offset_ms)) > 600_000:
+            return
+        msg = None
+        with self.lock:
+            wall_ms = int(time.time() * 1000)
+            mono_ms = time.monotonic_ns() // 1_000_000
+            self._clock_last_wall_ms = wall_ms
+            self._clock_last_mono_ms = mono_ms
+            new_offset = 0 if (synced and abs(int(offset_ms)) < 50) else int(offset_ms)
+            if abs(new_offset - self._clock_offset_ms) > 20:
+                self._ref_cache = self._spot_cache = self._book_cache = None
+            self._clock_offset_ms = new_offset
+            if synced:
+                self._clock_synced = True
+                self._clock_last_sync = time.monotonic()
+            if abs(self._clock_offset_ms) >= 300 and (
+                self._clock_reported_offset is None or abs(self._clock_offset_ms - self._clock_reported_offset) >= 500
+            ):
+                self._clock_reported_offset = self._clock_offset_ms
+                msg = "检测到本机时钟偏差 %+d ms，已自动校准至服务器时间" % (-self._clock_offset_ms)
+        if msg:
+            self.emit("status", msg)
+
+    def _observe_server_event_ms(self, event_ms, local_wall_ms):
+        with self.lock:
+            _ = self._now_ms()
+            if event_ms > local_wall_ms + self._clock_offset_ms:
+                needed = int(event_ms - local_wall_ms + 50)
+                if abs(needed) <= 600_000 and (not self._clock_synced or needed - self._clock_offset_ms <= 5000):
+                    self._apply_clock_offset(needed, synced=False)
+
+    def _sync_clock(self, force=False):
+        if not force and self._clock_synced and time.monotonic() - self._clock_last_sync < 60.0:
+            return
+        try:
+            t0 = int(time.time() * 1000)
+            req = urllib.request.Request(
+                "https://data-api.binance.vision/api/v3/time",
+                headers={"User-Agent": "BTC5mLivePaper/1.0"},
+            )
+            with urllib.request.urlopen(req, timeout=4) as response:
+                server_ms = int(json.load(response)["serverTime"])
+            t1 = int(time.time() * 1000)
+            rtt = t1 - t0
+            if 0 <= rtt <= 4000:
+                offset = int(server_ms - (t0 + t1) // 2)
+                self._apply_clock_offset(offset, synced=True)
+        except Exception:
+            pass
 
     def start(self):
         self.threads = [threading.Thread(target=f, daemon=True) for f in (self.discovery, self.prediction, self.spot_stream)]
@@ -198,6 +290,11 @@ class LiveFeed:
             self.book = self.reference = self.spot = None
             self.trading_status.clear()
             self.rounds.clear()
+            self._ref_cache = self._spot_cache = self._book_cache = None
+            self._ref_ver = self._spot_ver = self._book_ver = 0
+            self._ref_max_t = self._ref_max_recv = -1
+            self._spot_max_t = self._spot_max_recv = -1
+            self._book_max_t = -1
 
     def mark_market_restricted(self, market_id, reason):
         # An explicit rejection affects this market only. It is not a global halt.
@@ -207,13 +304,26 @@ class LiveFeed:
                 self.market_restrictions.pop(next(iter(self.market_restrictions)))
 
     def active(self, now=None):
-        now = time.time() if now is None else now
+        now = (self._now_ms() / 1000.0) if now is None else now
         active = [r for r in self.rounds.values() if r["start"] <= now < r["end"]]
         return max(active, key=lambda r: r["start"]) if active else None
 
     def request(self, path):
         req = urllib.request.Request(API_BASE + "/v1" + path, headers={"x-api-key": self.api_key, "User-Agent": "BTC5mLivePaper/1.0"})
+        t0 = int(time.time() * 1000)
         with urllib.request.urlopen(req, timeout=12) as response:
+            t1 = int(time.time() * 1000)
+            if not self._clock_synced:
+                date_hdr = response.headers.get("Date")
+                if date_hdr:
+                    try:
+                        import email.utils
+                        srv_ms = int(email.utils.parsedate_to_datetime(date_hdr).timestamp() * 1000)
+                        offset = int(srv_ms - (t0 + t1) // 2)
+                        if abs(offset) >= 1000:
+                            self._apply_clock_offset(offset, synced=False)
+                    except Exception:
+                        pass
             payload = json.load(response)
         if not payload.get("success"):
             raise ValueError("API success=false")
@@ -221,13 +331,14 @@ class LiveFeed:
 
     def discovery(self):
         while not self.stop_event.is_set():
+            self._sync_clock()
             try:
                 categories = self.request("/series/btc-updown-5m/rounds?status=ACTIVE&first=20")
                 parsed = [parse_round(c) for c in categories]
                 with self.lock:
                     for item in parsed:
                         self.rounds[item["id"]] = item
-                    now = time.time()
+                    now = self._now_ms() / 1000.0
                     self.rounds = {key: value for key, value in self.rounds.items() if value["end"] >= now - 600}
                 if not self.discovery_ok:
                     self.emit("status", "Predict.fun局次连接正常")
@@ -286,7 +397,9 @@ class LiveFeed:
                         if not message.get("success"):
                             self.emit("warning", "订阅失败：" + requested + " / " + str(message.get("error")))
                         continue
-                    data, now_ms = message.get("data"), int(time.time() * 1000)
+                    data = message.get("data")
+                    local_ms = int(time.time() * 1000)
+                    now_ms = self._now_ms()
                     if topic.startswith("predictTradingStatus/"):
                         market_id = topic.rsplit("/", 1)[-1]
                         value = data.get("tradingStatus", data.get("status")) if isinstance(data, dict) else data
@@ -304,15 +417,25 @@ class LiveFeed:
                                 self.book_sequence += 1
                                 features=quote(data,current['yes_up'],current['precision']);features['market_id']=current['market_id']
                                 self.book_events.append((now_ms,self.book_sequence,features))
+                                self._book_ver += 1
+                                if now_ms > self._book_max_t:
+                                    self._book_max_t = now_ms
                     elif topic.startswith("chainlinkAssetPriceUpdate/"):
                         price = number(data.get("price"))
                         stamp = data.get("publishTime", data.get("publish_time", data.get("timestamp")))
                         event_ms = int(epoch(stamp) * 1000) if stamp is not None else None
                         if price is not None and event_ms is not None:
+                            self._observe_server_event_ms(event_ms, local_ms)
+                            now_ms = self._now_ms()
                             with self.lock:
                                 self.reference = {"price": price, "event_ms": event_ms, "recv_ms": now_ms}
                                 if not self.reference_events or event_ms>self.reference_events[-1][0]:
                                     self.reference_events.append((event_ms,price,now_ms))
+                                    self._ref_ver += 1
+                                    if event_ms > self._ref_max_t:
+                                        self._ref_max_t = event_ms
+                                    if now_ms > self._ref_max_recv:
+                                        self._ref_max_recv = now_ms
             except Exception as error:
                 self.emit("warning", "预测流断开，正在重连：%s" % type(error).__name__)
             finally:
@@ -347,12 +470,21 @@ class LiveFeed:
                     data = data.get("data", data)
                     price = number(data.get("p"))
                     if price is not None:
+                        local_ms = int(time.time() * 1000)
+                        ev_ms = int(data.get("T", data.get("E", local_ms)))
                         with self.lock:
-                            self.spot = {"price": price, "event_ms": int(data.get("T", data.get("E", time.time() * 1000))), "recv_ms": int(time.time() * 1000)}
-                            point=(self.spot['event_ms'],price,self.spot['recv_ms'])
+                            self._observe_server_event_ms(ev_ms, local_ms)
+                            recv_ms = self._now_ms()
+                            self.spot = {"price": price, "event_ms": ev_ms, "recv_ms": recv_ms}
+                            point=(ev_ms,price,recv_ms)
                             if self.spot_events and point[0]<self.spot_events[-1][0]:continue
                             if self.spot_events and self.spot_events[-1][0]//100==point[0]//100:self.spot_events[-1]=point
                             else:self.spot_events.append(point)
+                            self._spot_ver += 1
+                            if point[0] > self._spot_max_t:
+                                self._spot_max_t = point[0]
+                            if point[2] > self._spot_max_recv:
+                                self._spot_max_recv = point[2]
             except Exception:
                 self.emit("warning", "币安现货流断开，正在重连")
             finally:
@@ -369,21 +501,23 @@ class LiveFeed:
     def chart_snapshot(self):
         """UI-only prices, independent of account computation and execution."""
         with self.lock:
-            now_ms = int(time.time() * 1000)
+            now_ms = self._now_ms()
             current = self.active(now_ms / 1000)
             ref = self.reference
             reference = dict(ref) if (ref and self.reference_ok and
                 0 <= now_ms-ref['recv_ms'] <= REFERENCE_RECV_MAX_AGE_MS and
-                0 <= now_ms-ref['event_ms'] <= REFERENCE_EVENT_MAX_AGE_MS) else None
+                -5000 <= now_ms-ref['event_ms'] <= REFERENCE_EVENT_MAX_AGE_MS) else None
             spot = dict(self.spot) if (self.spot and
                 0 <= now_ms-self.spot['recv_ms'] <= 5000 and
-                self.spot.get('event_ms',now_ms) <= now_ms) else None
+                self.spot.get('event_ms',now_ms) <= now_ms + 5000) else None
             return dict(now_ms=now_ms, reference=reference, spot=spot,
                         round={key:current.get(key) for key in ('id','start','end','target')} if current else None)
 
     def snapshot(self, signal_max_age_seconds=2):
         with self.lock:
-            now_ms = int(time.time() * 1000)
+            now_ms = self._now_ms()
+            mono_ns = time.monotonic_ns()
+            clock_offset_ms = self._clock_offset_ms
             current = copy.deepcopy(self.active(now_ms / 1000))
             book_fresh = self.book_recv_ms is not None and now_ms-self.book_recv_ms <= BOOK_MAX_AGE_MS
             book = copy.deepcopy(self.book) if self.book and book_fresh and current and str(self.book.get("marketId")) == str(current["market_id"]) else None
@@ -398,9 +532,24 @@ class LiveFeed:
                 spot = None
             connected = self.pred_connected
             book_recv_ms = self.book_recv_ms
-            ref_events=tuple((t,v) for t,v,recv in self.reference_events if t<=now_ms and recv<=now_ms)
-            spot_events=tuple((t,v) for t,v,recv in self.spot_events if t<=now_ms and recv<=now_ms)
-            book_events=tuple((t,seq,features) for t,seq,features in self.book_events if t<=now_ms)
+            if self._ref_cache is not None and self._ref_cache[0] == self._ref_ver and self._ref_max_t <= now_ms and self._ref_max_recv <= now_ms:
+                ref_events = self._ref_cache[1]
+            else:
+                ref_events = tuple((t,v) for t,v,recv in self.reference_events if t<=now_ms and recv<=now_ms)
+                if self._ref_max_t <= now_ms and self._ref_max_recv <= now_ms:
+                    self._ref_cache = (self._ref_ver, ref_events)
+            if self._spot_cache is not None and self._spot_cache[0] == self._spot_ver and self._spot_max_t <= now_ms and self._spot_max_recv <= now_ms:
+                spot_events = self._spot_cache[1]
+            else:
+                spot_events = tuple((t,v) for t,v,recv in self.spot_events if t<=now_ms and recv<=now_ms)
+                if self._spot_max_t <= now_ms and self._spot_max_recv <= now_ms:
+                    self._spot_cache = (self._spot_ver, spot_events)
+            if self._book_cache is not None and self._book_cache[0] == self._book_ver and self._book_max_t <= now_ms:
+                book_events = self._book_cache[1]
+            else:
+                book_events = tuple((t,seq,features) for t,seq,features in self.book_events if t<=now_ms)
+                if self._book_max_t <= now_ms:
+                    self._book_cache = (self._book_ver, book_events)
             if reference and reference['event_ms']>now_ms:reference=None
             status = copy.deepcopy(self.trading_status.get(str(current["market_id"]))) if current else None
             metadata=(current or {}).get('market_details') or {}
@@ -411,7 +560,7 @@ class LiveFeed:
             tradable=(quality_issue is None and market_status_allows_trading(trading_value)
                       and market_status_allows_trading(metadata.get('status')))
         quotes = quote(book, current["yes_up"], current["precision"]) if book and current else {}
-        return {"now_ms": now_ms, "round": current, "book": book, "book_recv_ms": book_recv_ms,
+        return {"now_ms": now_ms, "_mono_ns": mono_ns, "_clock_offset_ms": clock_offset_ms, "round": current, "book": book, "book_recv_ms": book_recv_ms,
                 "reference": reference, "spot": spot, "quotes": quotes, "connected": connected,
                 "market_status": trading_value, "tradable": tradable, "market_restriction":restriction,"data_quality_issue":quality_issue,
                 "_shared_reference":ref_events,"_shared_spot":spot_events,"_shared_books":book_events,"_transport_epoch":self.transport_epoch}
@@ -742,17 +891,36 @@ class PaperSession:
         now_m = time.monotonic()
         if now_m - self._last_stitch_check < 5.0:
             return
-        self._last_stitch_check = now_m
         path = str(self.history_db_path)
         if not path.lower().endswith((".sqlite", ".sqlite3", ".db")):
+            self._last_stitch_check = now_m
             return
         live_start = int(self.live_start_ms)
+        resolved = str(Path(path).resolve())
+        cache_key = (resolved, live_start // 5000)
+        with _STITCH_LOCK:
+            cached = _STITCH_CACHE.get(cache_key)
+            if cached is not None:
+                ttl = 30.0 if cached[1] is not None else 4.5
+                if now_m - cached[0] < ttl:
+                    self._last_stitch_check = now_m
+                    if cached[1] is not None:
+                        self._stitch_pending = cached[1]
+                    return
+            if cache_key in _STITCH_INFLIGHT:
+                return
+            _STITCH_INFLIGHT.add(cache_key)
+        self._last_stitch_check = now_m
         self._stitch_in_flight = True
         def worker():
+            result = None
             try:
                 import sqlite3
-                db = sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True, timeout=2)
-                row = db.execute("SELECT MAX(COALESCE(reference_event_ms,sample_ms,ts*1000)) FROM samples WHERE reference_price IS NOT NULL").fetchone()
+                db = sqlite3.connect(Path(resolved).as_uri() + "?mode=ro", uri=True, timeout=2)
+                row = db.execute(
+                    "SELECT COALESCE(reference_event_ms,sample_ms,ts*1000) FROM samples "
+                    "WHERE reference_price IS NOT NULL ORDER BY ts DESC LIMIT 1"
+                ).fetchone()
                 max_ms = int(row[0]) if row and row[0] is not None else 0
                 if max_ms >= live_start - 8000:
                     start_s = (live_start - 3600 * 1000) / 1000.0 - 5.0
@@ -762,11 +930,19 @@ class PaperSession:
                         "WHERE ts>=? AND ts<=? AND reference_price IS NOT NULL ORDER BY ts",
                         (start_s, end_s),
                     ).fetchall()
-                    self._stitch_pending = [(int(s), float(p)) for s, p in rows]
+                    result = [(int(s), float(p)) for s, p in rows]
                 db.close()
+                if result is not None:
+                    self._stitch_pending = result
+                with _STITCH_LOCK:
+                    _STITCH_CACHE[cache_key] = (time.monotonic(), result)
+                    while len(_STITCH_CACHE) > 16:
+                        _STITCH_CACHE.pop(next(iter(_STITCH_CACHE)))
             except Exception:
                 pass
             finally:
+                with _STITCH_LOCK:
+                    _STITCH_INFLIGHT.discard(cache_key)
                 self._stitch_in_flight = False
         threading.Thread(target=worker, daemon=True).start()
 
@@ -956,7 +1132,7 @@ class PaperSession:
                     round_id=round_info["id"],
                 ))
             return output
-        if self.account_provider is None and int(time.time()*1000)-now_ms>int(self.settings.get('signal_max_age_seconds',2)*1000):
+        if self.account_provider is None and snapshot_age_ms(snapshot)>int(self.settings.get('signal_max_age_seconds',2)*1000):
             return output+self.diagnostic_once('stale_computation','模拟信号计算完成时已过期，本次不成交')
         side = plan["side"]
         buy_levels, sell_levels = levels(snapshot["book"], round_info, side, True), levels(snapshot["book"], round_info, side, False)
@@ -1016,7 +1192,7 @@ class PaperSession:
             return [self.event("cancel", "订单到达时盘口不可用，已取消")]
         if not snapshot.get('connected') or not snapshot.get('tradable',True):
             return [self.event('cancel','订单到达时市场暂停撮合或行情断开，本单不成交')]
-        if self.account_provider is None and (snapshot['now_ms']-pending['due_ms']>1500 or int(time.time()*1000)-snapshot['now_ms']>int(self.settings.get('signal_max_age_seconds',2)*1000)):
+        if self.account_provider is None and (snapshot['now_ms']-pending['due_ms']>1500 or snapshot_age_ms(snapshot)>int(self.settings.get('signal_max_age_seconds',2)*1000)):
             return [self.event('cancel','模拟计算错过订单到达时刻，本单不补成交')]
         fee = round_info.get("fee_bps")
         if fee is None:
@@ -1343,14 +1519,9 @@ class PaperSession:
 
 class LiveSimulationPanel:
     CHART_WINDOW_SECONDS = 180
-    BG = "#0b1220"
-    CARD = "#111c2d"
-    BORDER = "#1e293b"
-    TEXT = "#f1f5f9"
-    MUTED = "#94a3b8"
-    GREEN = "#10b981"
-    RED = "#f43f5e"
-    ACCENT = "#38bdf8"
+    BG, CARD, BORDER = "#040e1b", "#091828", "#2b4a68"
+    TEXT, MUTED = "#f1f6ff", "#96aec9"
+    GREEN, RED, ACCENT = "#41efbf", "#ff7188", "#0ae8f3"
 
     def __init__(self, parent, tk, ttk, callbacks):
         self.parent, self.tk, self.ttk, self.cb = parent, tk, ttk, callbacks
@@ -1360,7 +1531,7 @@ class LiveSimulationPanel:
         self.started_at = None
         self.last_snapshot = None
         self.messages = queue.Queue()
-        self.price_points = []
+        self.price_points = deque()
         self.last_chart_second = None
         self.last_chart_sample_at = None
         self._chart_end = None
@@ -1368,12 +1539,24 @@ class LiveSimulationPanel:
         self._chart_sample_clock = None
         self._chart_job = None
         self._chart_closed = False
+        self._chart_items = None
+        self._chart_geom = None
+        self._chart_y_texts = [None] * 5
+        self._chart_x_texts = [None] * 7
+        self._chart_x_secs = [None] * 7
+        self._chart_data_ver = 0
+        self._chart_last_render = None
+        self._chart_hidden = True
+        self._chart_target_visible = False
+        self._chart_pool_vis = {1: 0, 2: 0}
+        self._warmup_fg = None
+        self._warmup_pct_val = None
         self.saved_daily = None
         self.warmup_announced = False
         self.build()
         self.refresh_profiles()
         parent.after(200, self.tick)
-        self._chart_job = parent.after(33, self.animate_chart)
+        self._chart_job = parent.after(80, self.animate_chart)
 
     def label(self, parent, text="", variable=None, size=11, color=None, bold=False, **pack):
         widget = self.tk.Label(parent, text=text, textvariable=variable, bg=parent.cget("bg"), fg=color or self.TEXT,
@@ -1383,66 +1566,16 @@ class LiveSimulationPanel:
 
     def build(self):
         tk, ttk = self.tk, self.ttk
-        self.parent.configure(bg=self.BG)
-        header = tk.Frame(self.parent, bg=self.BG, padx=22, pady=16);header.pack(fill="x")
-        self.label(header, "实时模拟盘（已合并影子模拟）", size=23, bold=True, side="left")
-        self.live_status = tk.StringVar(value="未启动 · 模拟与影子逻辑已统一 · 不发送真实订单")
-        self.label(header, variable=self.live_status, size=11, color=self.MUTED, side="right")
-
-        control = tk.Frame(self.parent, bg=self.CARD, highlightthickness=1, highlightbackground=self.BORDER, padx=18, pady=12);control.pack(fill="x", padx=22, pady=(0, 10))
-        left = tk.Frame(control, bg=self.CARD);left.pack(side="left", fill="x", expand=True)
-        self.label(left, "策略", size=9, color=self.MUTED, side="top", anchor="w")
-        self.strategy_var = tk.StringVar()
-        self.strategy_controls = left
-        buttons = tk.Frame(control, bg=self.CARD);buttons.pack(side="right")
-        self.start_btn = tk.Button(buttons, text="▶ 开始实时模拟", command=self.start, bg=self.GREEN, fg="#04140f", font=("Microsoft YaHei UI", 11, "bold"), relief="flat", cursor="hand2", padx=18, pady=9);self.start_btn.pack(side="left", padx=4)
-        self.stop_btn = tk.Button(buttons, text="停止", command=self.stop, state="disabled", bg="#f59e0b", fg="#1a1104", font=("Microsoft YaHei UI", 11, "bold"), relief="flat", cursor="hand2", padx=14, pady=9);self.stop_btn.pack(side="left", padx=4)
-        self.reset_risk_btn = tk.Button(buttons, text="重置今日额度", command=self.reset_daily_risk, bg="#6366f1", fg="white", font=("Microsoft YaHei UI", 10, "bold"), relief="flat", cursor="hand2", padx=12, pady=9);self.reset_risk_btn.pack(side="left", padx=4)
-        self.end_btn = tk.Button(buttons, text="结束本次", command=self.end_session, bg=self.RED, fg="white", font=("Microsoft YaHei UI", 11, "bold"), relief="flat", cursor="hand2", padx=14, pady=9);self.end_btn.pack(side="left", padx=4)
-
-        warmup_card = tk.Frame(self.parent, bg=self.CARD, highlightthickness=1, highlightbackground=self.BORDER, padx=18, pady=9);warmup_card.pack(fill="x", padx=22, pady=(0, 10))
-        self.warmup_var = tk.StringVar(value="等待开始 · 启动后自动预热 180 秒（3分钟）")
-        self.warmup_label = self.label(warmup_card, variable=self.warmup_var, size=10, color=self.MUTED, bold=True, side="left")
-        self.warmup_pct = tk.StringVar(value="0%")
-        self.label(warmup_card, variable=self.warmup_pct, size=10, color=self.MUTED, side="right", padx=(8, 0))
-        self.warmup_bar = ttk.Progressbar(warmup_card, style="Live.Horizontal.TProgressbar", orient="horizontal", length=280, mode="determinate", maximum=100)
-        self.warmup_bar.pack(side="right", padx=(12, 0))
-
-        body = tk.Frame(self.parent, bg=self.BG);body.pack(fill="both", expand=True, padx=22, pady=(0, 16));body.grid_propagate(False)
-        # Keep card boundaries stable.  Dynamic account/status text must not
-        # feed back into grid's requested sizes and move the chart split.
-        body.columnconfigure(0, weight=3, minsize=680);body.columnconfigure(1, weight=2, minsize=360)
-        body.rowconfigure(0, weight=3, minsize=300);body.rowconfigure(1, weight=2, minsize=220)
-        chart_card = tk.Frame(body, bg=self.CARD, highlightthickness=1, highlightbackground=self.BORDER, padx=14, pady=12);chart_card.grid(row=0, column=0, sticky="nsew", padx=(0, 8), pady=(0, 8))
-        top = tk.Frame(chart_card, bg=self.CARD);top.pack(fill="x")
-        self.label(top, "BTC 实时价格 · 固定显示最近180秒（3分钟）", size=12, bold=True, side="left")
-        self.price_text = tk.StringVar(value="参考价 —   现货 —")
-        self.label(top, variable=self.price_text, size=11, color=self.GREEN, side="right")
-        self.chart = tk.Canvas(chart_card, bg="#08101c", highlightthickness=1, highlightbackground="#172538");self.chart.pack(fill="both", expand=True, pady=(8, 0));self.chart.bind("<Configure>", lambda e:self.draw_chart())
-
-        round_card = tk.Frame(body, bg=self.CARD, highlightthickness=1, highlightbackground=self.BORDER, padx=18, pady=14);round_card.grid(row=0, column=1, sticky="nsew", padx=(8, 0), pady=(0, 8))
-        self.label(round_card, "当前五分钟", size=12, bold=True, fill="x")
-        self.round_time = tk.StringVar(value="等待连接")
-        self.label(round_card, variable=self.round_time, size=22, color=self.ACCENT, bold=True, fill="x", pady=(14, 6))
-        self.round_detail = tk.StringVar(value="目标 —\n参考 —\n价差 —")
-        self.label(round_card, variable=self.round_detail, size=12, fill="x", pady=6)
-        self.connection = tk.StringVar(value="预测流 ○   参考价 ○   币安 ○")
-        self.label(round_card, variable=self.connection, size=10, color=self.MUTED, fill="x", pady=(10, 0))
-
-        market = tk.Frame(body, bg=self.BG);market.grid(row=1, column=0, sticky="nsew", padx=(0, 8), pady=(8, 0));market.columnconfigure(0, weight=1);market.columnconfigure(1, weight=1)
-        self.up_vars = [tk.StringVar(value="—") for _ in range(3)];self.down_vars = [tk.StringVar(value="—") for _ in range(3)]
-        for col, (title, color, variables) in enumerate((("涨 UP", self.GREEN, self.up_vars), ("跌 DOWN", self.RED, self.down_vars))):
-            card = tk.Frame(market, bg=self.CARD, highlightthickness=1, highlightbackground=self.BORDER, padx=18, pady=13);card.grid(row=0, column=col, sticky="nsew", padx=(0, 7) if col == 0 else (7, 0))
-            self.label(card, title, size=14, color=color, bold=True, fill="x")
-            self.label(card, variable=variables[0], size=25, color=color, bold=True, fill="x", pady=(6, 4))
-            self.label(card, variable=variables[1], size=11, fill="x")
-            self.label(card, variable=variables[2], size=10, color=self.MUTED, fill="x", pady=(4, 0))
-
-        account = tk.Frame(body, bg=self.CARD, highlightthickness=1, highlightbackground=self.BORDER, padx=16, pady=12);account.grid(row=1, column=1, sticky="nsew", padx=(8, 0), pady=(8, 0))
-        self.label(account, "首个模拟账户 · 全部策略见实时看盘", size=12, bold=True, fill="x")
-        self.account_text = tk.StringVar(value="等待开始")
-        self.label(account, variable=self.account_text, size=11, fill="x", pady=(6, 6))
-        self.log = tk.Listbox(account, bg="#08101c", fg=self.TEXT, selectbackground="#1e3a5f", borderwidth=0, highlightthickness=1, highlightbackground="#172538", font=("Microsoft YaHei UI", 9));self.log.pack(fill="both", expand=True)
+        from quant_ui import live
+        self.live_status=tk.StringVar(value="未启动")
+        self.strategy_var=tk.StringVar()
+        self.price_text=tk.StringVar(value="参考价 —   现货 —")
+        self.round_time=tk.StringVar(value="等待连接")
+        self.round_detail=tk.StringVar(value="目标 —\n参考 —\n价差 —")
+        self.connection=tk.StringVar(value="预测流 ○   参考价 ○   币安 ○")
+        self.up_vars,self.down_vars=([tk.StringVar(value="—") for _ in range(3)] for _ in range(2))
+        self.account_text=tk.StringVar(value="等待开始")
+        live(self)
 
     def refresh_profiles(self):
         profiles = self.cb["profiles"]()
@@ -1510,7 +1643,7 @@ class LiveSimulationPanel:
         self.add_log("已重置今日模拟风控额度；余额和本次盈亏保持不变")
 
     def start(self):
-        from tkinter import messagebox
+        from quant_ui import dialogs as messagebox
         if self.running:
             return
         key, source = discover_key(self.cb["config_paths"]())
@@ -1543,7 +1676,7 @@ class LiveSimulationPanel:
         self.feed.start()
         self.started_at = time.time()
         self.running = self.locked = True
-        self.price_points.clear();self.last_chart_second = None;self.last_chart_sample_at = None;self._chart_end = None;self.log.delete(0, "end")
+        self.price_points.clear();self._chart_data_ver += 1;self.last_chart_second = None;self.last_chart_sample_at = None;self._chart_end = None;self.log.delete(0, "end")
         self.choose_button.configure(state="disabled")
         self.start_btn.configure(state="disabled");self.stop_btn.configure(state="normal")
         self.live_status.set("运行中 · %s · 最近一小时滚动缓存" % name)
@@ -1566,7 +1699,7 @@ class LiveSimulationPanel:
         self.add_log("已停止连接；缓存未删除")
 
     def end_session(self):
-        from tkinter import messagebox
+        from quant_ui import dialogs as messagebox
         if not self.session:
             return
         if self.running:
@@ -1593,7 +1726,7 @@ class LiveSimulationPanel:
         self.session.purge_market_data()
         self.feed = self.session = self.last_snapshot = None
         self.locked = False;self.started_at = None
-        self.price_points.clear();self.last_chart_sample_at = None;self._chart_end = None;self.log.delete(0, "end")
+        self.price_points.clear();self._chart_data_ver += 1;self.last_chart_sample_at = None;self._chart_end = None;self.log.delete(0, "end")
         self.choose_button.configure(state="normal")
         self.start_btn.configure(state="normal",text="开始实时模拟");self.stop_btn.configure(state="disabled")
         self.live_status.set("未启动 · 模拟与影子逻辑已统一 · 不发送真实订单")
@@ -1602,7 +1735,7 @@ class LiveSimulationPanel:
             for variable in variables: variable.set("—")
         self.account_text.set("上次报告\n净收益 %+.4f U｜%d胜/%d负｜最大回撤 %.4f U" %
                               (report["realized_pnl"],report["wins"],report["losses"],report["max_realized_drawdown"]))
-        self.connection.set("预测流 ○   参考价 ○   币安 ○");self.draw_chart()
+        self.connection.set("预测流 ○   参考价 ○   币安 ○");self.draw_chart(force=True)
         messagebox.showinfo("本次实时模拟报告",text)
 
     def add_log(self, text):
@@ -1628,8 +1761,12 @@ class LiveSimulationPanel:
             self.update_display(snapshot)
         self.parent.after(250, self.tick)
 
+    def _set_var(self, var, value):
+        if var.get() != value:
+            var.set(value)
+
     def animate_chart(self):
-        """30 Hz visual clock, 4 Hz transport reads; never takes account locks."""
+        """Adaptive incremental chart animation; never takes account locks."""
         self._chart_job = None
         if self._chart_closed:return
         try:
@@ -1644,28 +1781,32 @@ class LiveSimulationPanel:
                         now = snapshot['now_ms']/1000
                         ref = (snapshot.get('reference') or {}).get('price')
                         spot = (snapshot.get('spot') or {}).get('price')
+                        if self.price_points and now < self.price_points[-1][0] - 0.5:
+                            self.price_points.clear()
+                            self._chart_clock_anchor = None
+                            self._chart_end = None
+                            self._chart_data_ver += 1
                         if ref is not None or spot is not None:
                             if not self.price_points or now > self.price_points[-1][0]:
                                 target = (snapshot.get('round') or {}).get('target')
                                 self.price_points.append((now,ref,spot,target))
+                                self._chart_data_ver += 1
                                 if self._chart_clock_anchor is None:
                                     self._chart_clock_anchor = (now,clock)
                                 self.last_chart_sample_at = now
                 if self._chart_clock_anchor is not None and self.price_points:
                     epoch,origin = self._chart_clock_anchor
-                    # Reveal the real line 300ms behind receipt, so each
-                    # endpoint advances through an already received segment.
-                    # A monotonic clock makes scrolling independent of arrivals.
                     end = min(epoch+clock-origin-.30,self.price_points[-1][0])
                     self._chart_end = end if self._chart_end is None else max(self._chart_end,end)
                     cutoff = self._chart_end-self.CHART_WINDOW_SECONDS
-                    # Keep one point before the left edge for clipping.
                     while len(self.price_points)>2 and self.price_points[1][0]<cutoff:
-                        self.price_points.pop(0)
-                    if self.chart.winfo_ismapped():self.draw_chart()
+                        self.price_points.popleft()
+                        self._chart_data_ver += 1
+                    if self.chart.winfo_ismapped():self.draw_chart(force=False)
         finally:
             if not self._chart_closed:
-                self._chart_job = self.parent.after(33,self.animate_chart)
+                delay = 80 if (self.running and self.feed and self.chart.winfo_ismapped()) else 250
+                self._chart_job = self.parent.after(delay,self.animate_chart)
 
     def stop_chart_animation(self):
         self._chart_closed = True
@@ -1677,107 +1818,280 @@ class LiveSimulationPanel:
         now, round_info = snapshot["now_ms"] / 1000, snapshot.get("round")
         reference = snapshot["reference"]["price"] if snapshot.get("reference") else None
         spot = snapshot["spot"]["price"] if snapshot.get("spot") else None
-        self.price_text.set("参考价 %s   现货 %s" % ("—" if reference is None else "%.2f" % reference, "—" if spot is None else "%.2f" % spot))
+        self._set_var(self.price_text, "参考价 %s   现货 %s" % ("—" if reference is None else "%.2f" % reference, "—" if spot is None else "%.2f" % spot))
         if round_info:
             remaining = max(0, round_info["end"] - now)
-            self.round_time.set("%02d:%02d" % (remaining // 60, remaining % 60))
+            self._set_var(self.round_time, "%02d:%02d" % (remaining // 60, remaining % 60))
             difference = None if reference is None or round_info.get("target") is None else reference - round_info["target"]
-            self.round_detail.set("目标  %s\n参考  %s\n价差  %s" %
+            self._set_var(self.round_detail, "目标  %s\n参考  %s\n价差  %s" %
                 ("—" if round_info.get("target") is None else "%.2f" % round_info["target"], "—" if reference is None else "%.2f" % reference,
                  "—" if difference is None else "%+.2f" % difference))
+        else:
+            self._set_var(self.round_time,"等待连接")
+            self._set_var(self.round_detail,"目标 —\n参考 —\n价差 —")
         quotes = snapshot.get("quotes", {})
         for prefix, variables in (("up", self.up_vars), ("down", self.down_vars)):
             ask, bid = quotes.get(prefix + "_ask"), quotes.get(prefix + "_bid")
-            variables[0].set("—" if ask is None else "%.1f%%" % (ask * 100))
-            variables[1].set("买入 %s   卖出 %s" % ("—" if ask is None else "%.3f" % ask, "—" if bid is None else "%.3f" % bid))
-            variables[2].set("最优买档份额 %s   最优卖档份额 %s" %
+            self._set_var(variables[0], "—" if ask is None else "%.1f%%" % (ask * 100))
+            self._set_var(variables[1], "买入 %s   卖出 %s" % ("—" if ask is None else "%.3f" % ask, "—" if bid is None else "%.3f" % bid))
+            self._set_var(variables[2], "最优买档份额 %s   最优卖档份额 %s" %
                 ("—" if quotes.get(prefix + "_ask_size") is None else "%.2f" % quotes[prefix + "_ask_size"], "—" if quotes.get(prefix + "_bid_size") is None else "%.2f" % quotes[prefix + "_bid_size"]))
         ref_ok = snapshot.get("reference") is not None
-        self.connection.set("预测流 %s   参考价 %s   币安 %s" % ("●" if snapshot.get("connected") else "○", "●" if ref_ok else "○", "●" if snapshot.get("spot") else "○"))
+        self._set_var(self.connection, "预测流 %s   参考价 %s   币安 %s" % ("●" if snapshot.get("connected") else "○", "●" if ref_ok else "○", "●" if snapshot.get("spot") else "○"))
         position = self.session.position
         position_text = "无持仓" if not position else "%s %.2fU｜浮动 %s" % ("涨" if position["side"] == "up" else "跌", position["cost"], "—" if self.session.last_mark is None else "%+.4f" % self.session.last_mark)
         elapsed = max(0,int(time.time()-self.started_at)) if self.started_at else 0
-        self.account_text.set("余额 %.4f U｜已实现 %+.4f U｜今日风控 %+.4f U\n%s｜交易 %d｜%d胜/%d负\n已运行 %02d:%02d｜原始策略数据仅保留最近1小时" %
-            (self.session.cash, self.session.realized, self.session.daily_realized, position_text, self.session.trade_count, self.session.wins, self.session.losses, elapsed // 60, elapsed % 60))
-        if self.session.entry_status:self.account_text.set(self.account_text.get()+'\n'+self.session.entry_status['text'])
+        acct_str = "余额 %.4f U｜已实现 %+.4f U｜今日风控 %+.4f U\n%s｜交易 %d｜%d胜/%d负\n已运行 %02d:%02d｜原始策略数据仅保留最近1小时" % (
+            self.session.cash, self.session.realized, self.session.daily_realized, position_text, self.session.trade_count, self.session.wins, self.session.losses, elapsed // 60, elapsed % 60)
+        if self.session.entry_status:acct_str += '\n' + self.session.entry_status['text']
+        self._set_var(self.account_text, acct_str)
         rstart = round_info.get("start") if round_info else None
         cont, req_s, c_r, r_r, ready, stitched = self.session.warmup_status(snapshot["now_ms"], rstart)
         p_sec = min(1.0, cont / req_s) if req_s > 0 else 1.0
         p_rnd = min(1.0, c_r / r_r) if r_r > 0 else 1.0
         pct = min(100.0, min(p_sec, p_rnd) * 100.0)
-        self.warmup_bar["value"] = pct
-        self.warmup_pct.set("%.0f%%" % pct)
+        pct_rounded = round(pct, 1)
+        if pct_rounded != self._warmup_pct_val:
+            self._warmup_pct_val = pct_rounded
+            self.warmup_bar["value"] = pct
+            self._set_var(self.warmup_pct, "%.0f%%" % pct)
         if ready:
             tag = "历史库已无缝对接" if stitched else "已满足策略所需窗口"
-            self.warmup_var.set("✓ 数据已完整对接（%s）· 策略正式运行中（已连续 %d 秒）" % (tag, int(cont)))
-            self.warmup_label.configure(fg=self.GREEN)
+            self._set_var(self.warmup_var, "✓ 数据已完整对接（%s）· 策略正式运行中（已连续 %d 秒）" % (tag, int(cont)))
+            if self._warmup_fg != self.GREEN:
+                self._warmup_fg = self.GREEN
+                self.warmup_label.configure(fg=self.GREEN)
             if not self.warmup_announced:
                 self.warmup_announced = True
-                self.live_status.set("运行中 · 数据已完整对接")
+                self._set_var(self.live_status, "运行中 · 数据已完整对接")
                 self.add_log("✓ %s，数据已完整对接，策略正式开始运行！" % tag)
         else:
             rem_s = max(0, int(math.ceil(req_s - cont)))
             if r_r > 0 and c_r < r_r:
-                self.warmup_var.set("数据预热中：已连续 %d/%d 秒｜完整局 %d/%d（等待历史库重合对接…）" % (int(cont), int(req_s), c_r, r_r))
+                self._set_var(self.warmup_var, "数据预热中：已连续 %d/%d 秒｜完整局 %d/%d（等待历史库重合对接…）" % (int(cont), int(req_s), c_r, r_r))
             else:
-                self.warmup_var.set("数据预热中：已连续 %d / %d 秒（还需约 %d 秒｜同步检测历史库重合…）" % (int(cont), int(req_s), rem_s))
-            self.warmup_label.configure(fg="#fbbf24")
+                self._set_var(self.warmup_var, "数据预热中：已连续 %d / %d 秒（还需约 %d 秒｜同步检测历史库重合…）" % (int(cont), int(req_s), rem_s))
+            if self._warmup_fg != "#fbbf24":
+                self._warmup_fg = "#fbbf24"
+                self.warmup_label.configure(fg="#fbbf24")
             if self.warmup_announced:
                 self.warmup_announced = False
-                self.live_status.set("重新预热中…")
+                self._set_var(self.live_status, "重新预热中…")
 
-    def draw_chart(self):
-        canvas = self.chart;canvas.delete("all");width,height = canvas.winfo_width(),canvas.winfo_height()
+    def _ensure_chart_items(self):
+        if self._chart_items is not None:
+            return self._chart_items
+        canvas = self.chart
+        items = {
+            "empty": canvas.create_text(
+                0, 0,
+                text="启动后固定显示最近180秒（3分钟）BTC曲线\n停止保留缓存，结束本次才清除",
+                fill=self.MUTED, font=("Microsoft YaHei", 13), justify="center", state="hidden",
+            ),
+            "grid": [canvas.create_line(0, 0, 1, 0, fill="#264b64", dash=(2,3), state="hidden") for _ in range(5)],
+            "y_labels": [canvas.create_text(0, 0, text="", fill=self.MUTED, anchor="e", font=("Consolas", 9), state="hidden") for _ in range(5)],
+            "x_labels": [canvas.create_text(0, 0, text="", fill=self.MUTED, font=("Consolas", 9), state="hidden") for _ in range(7)],
+            "target_line": canvas.create_line(0, 0, 1, 0, fill="#f2c14e", width=1.5, dash=(7, 4), state="hidden"),
+            "target_text": canvas.create_text(0, 0, text="目标", fill="#f2c14e", anchor="e", font=("Microsoft YaHei", 9), state="hidden"),
+            "series": {1: [], 2: []},
+        }
+        self._chart_items = items
+        self._chart_geom = None
+        self._chart_y_texts = [None] * 5
+        self._chart_x_texts = [None] * 7
+        self._chart_x_secs = [None] * 7
+        self._chart_hidden = True
+        self._chart_target_visible = False
+        self._chart_pool_vis = {1: 0, 2: 0}
+        return items
+
+    def draw_chart(self, force=False):
+        canvas = self.chart
+        width, height = canvas.winfo_width(), canvas.winfo_height()
         if width < 100 or height < 100:
             return
+        items = self._ensure_chart_items()
         points = self.price_points
         if not points:
-            canvas.create_text(width/2, height/2, text="启动后固定显示最近180秒（3分钟）BTC曲线\n停止保留缓存，结束本次才清除", fill=self.MUTED, font=("Microsoft YaHei", 13), justify="center")
+            render_key = ("empty", width, height)
+            if not force and render_key == self._chart_last_render:
+                return
+            self._chart_last_render = render_key
+            if not self._chart_hidden:
+                for cid in items["grid"]:
+                    canvas.itemconfigure(cid, state="hidden")
+                for cid in items["y_labels"]:
+                    canvas.itemconfigure(cid, state="hidden")
+                for cid in items["x_labels"]:
+                    canvas.itemconfigure(cid, state="hidden")
+                canvas.itemconfigure(items["target_line"], state="hidden")
+                canvas.itemconfigure(items["target_text"], state="hidden")
+                self._chart_target_visible = False
+                for field, pool in items["series"].items():
+                    for cid in pool[:self._chart_pool_vis[field]]:
+                        canvas.itemconfigure(cid, state="hidden")
+                    self._chart_pool_vis[field] = 0
+                self._chart_hidden = True
+            canvas.coords(items["empty"], width / 2, height / 2)
+            canvas.itemconfigure(items["empty"], state="normal")
+            self._chart_geom = None
             return
-        left,right,top,bottom = 64,width-16,18,height-32
         end = self._chart_end if self._chart_end is not None else points[-1][0]
-        start = end-self.CHART_WINDOW_SECONDS
+        render_key = (width, height, int(end * 100), self._chart_data_ver)
+        if not force and render_key == self._chart_last_render:
+            return
+        self._chart_last_render = render_key
+        left, right, top, bottom = 64, width - 16, 18, height - 32
+        start = end - self.CHART_WINDOW_SECONDS
         visible = []
+        lo = float("inf")
+        hi = float("-inf")
         for point in points:
-            if point[0]<=end:
+            pt = point[0]
+            if pt <= end:
                 visible.append(point)
+                v1, v2, v3 = point[1], point[2], point[3]
+                if v1 is not None:
+                    if v1 < lo: lo = v1
+                    if v1 > hi: hi = v1
+                if v2 is not None:
+                    if v2 < lo: lo = v2
+                    if v2 > hi: hi = v2
+                if v3 is not None:
+                    if v3 < lo: lo = v3
+                    if v3 > hi: hi = v3
             else:
                 if visible:
-                    previous=visible[-1]
-                    duration=point[0]-previous[0]
-                    if 0<duration<=1.5:
-                        ratio=(end-previous[0])/duration
-                        values=[previous[i]+(point[i]-previous[i])*ratio
-                                if previous[i] is not None and point[i] is not None else None for i in (1,2)]
-                        visible.append((end,*values,previous[3]))
+                    previous = visible[-1]
+                    duration = pt - previous[0]
+                    if 0 < duration <= 3.5:
+                        ratio = (end - previous[0]) / duration
+                        p1, n1 = previous[1], point[1]
+                        p2, n2 = previous[2], point[2]
+                        iv1 = (p1 + (n1 - p1) * ratio) if (p1 is not None and n1 is not None) else None
+                        iv2 = (p2 + (n2 - p2) * ratio) if (p2 is not None and n2 is not None) else None
+                        if iv1 is not None:
+                            if iv1 < lo: lo = iv1
+                            if iv1 > hi: hi = iv1
+                        if iv2 is not None:
+                            if iv2 < lo: lo = iv2
+                            if iv2 > hi: hi = iv2
+                        visible.append((end, iv1, iv2, previous[3]))
                 break
-        if not visible:return
-        values = [value for _, ref, spot, target in visible for value in (ref, spot, target) if value is not None]
-        lo,hi = min(values),max(values)
-        if lo == hi:lo -= 1;hi += 1
-        pad = (hi-lo)*.08;lo -= pad;hi += pad
-        x=lambda stamp:left+(stamp-start)/(end-start)*(right-left);y=lambda value:bottom-(value-lo)/(hi-lo)*(bottom-top)
+        if not visible or hi < lo:
+            return
+        if lo == hi:
+            lo -= 1.0
+            hi += 1.0
+        pad = (hi - lo) * 0.08
+        lo -= pad
+        hi += pad
+        span_x = end - start
+        span_y = hi - lo
+        plot_w = right - left
+        plot_h = bottom - top
+        sx = plot_w / span_x
+        sy = plot_h / span_y
+        if self._chart_hidden:
+            canvas.itemconfigure(items["empty"], state="hidden")
+        geom_changed = (width, height) != self._chart_geom
+        if geom_changed:
+            self._chart_geom = (width, height)
+            for index in range(5):
+                yy = bottom - (index / 4) * plot_h
+                canvas.coords(items["grid"][index], left, yy, right, yy)
+                canvas.coords(items["y_labels"][index], left - 7, yy)
+            for position in range(7):
+                xx = left + (position / 6) * plot_w
+                canvas.coords(items["x_labels"][position], min(xx,width-35), height - 12)
+        if geom_changed or self._chart_hidden:
+            for index in range(5):
+                canvas.itemconfigure(items["grid"][index], state="normal")
+                canvas.itemconfigure(items["y_labels"][index], state="normal")
+            for position in range(7):
+                canvas.itemconfigure(items["x_labels"][position], state="normal")
+            self._chart_hidden = False
+        y_texts = self._chart_y_texts
         for index in range(5):
-            value=lo+(hi-lo)*index/4;yy=y(value);canvas.create_line(left,yy,right,yy,fill="#1d3046");canvas.create_text(left-7,yy,text="%.1f"%value,fill=self.MUTED,anchor="e",font=("Consolas",9))
+            txt = "%.1f" % (lo + span_y * index / 4)
+            if y_texts[index] != txt:
+                y_texts[index] = txt
+                canvas.itemconfigure(items["y_labels"][index], text=txt)
+        x_secs = self._chart_x_secs
+        x_texts = self._chart_x_texts
         for position in range(7):
-            stamp=start+(end-start)*position/6;xx=x(stamp);canvas.create_text(xx,height-12,text=datetime.fromtimestamp(stamp,TZ).strftime("%H:%M"),fill=self.MUTED,font=("Consolas",9))
-        for field,color in ((1,self.GREEN),(2,"#a9b7c8")):
-            coords=[];previous_time=None
+            stamp = start + span_x * position / 6
+            sec = int(stamp)
+            if x_secs[position] != sec:
+                x_secs[position] = sec
+                txt = datetime.fromtimestamp(stamp, TZ).strftime("%H:%M:%S")
+                if x_texts[position] != txt:
+                    x_texts[position] = txt
+                    canvas.itemconfigure(items["x_labels"][position], text=txt)
+        item_created = False
+        for field, color in ((1, self.ACCENT), (2, "#82a4bf")):
+            segments = []
+            seg = []
+            previous_time = None
+            last_px = last_py = -1000000
             for point in visible:
-                value=point[field]
-                if value is None or (previous_time is not None and point[0]-previous_time>1.5):
-                    if len(coords)>=4:canvas.create_line(*coords,fill=color,width=1.7)
-                    coords=[]
-                if value is not None:coords.extend((x(point[0]),y(value)))
-                previous_time=point[0]
-            if len(coords)>=4:canvas.create_line(*coords,fill=color,width=1.7)
-        # The current round's target is shown as a dashed guide so the live
-        # reference/spot curves can be read against the settlement threshold.
+                pt = point[0]
+                value = point[field]
+                if value is None or (previous_time is not None and pt - previous_time > 3.5):
+                    if len(seg) >= 4:
+                        segments.append(seg)
+                    seg = []
+                    last_px = last_py = -1000000
+                if value is not None:
+                    px = left + (pt - start) * sx
+                    py = bottom - (value - lo) * sy
+                    rpx = int(px + 0.5)
+                    rpy = int(py + 0.5)
+                    if rpx != last_px or rpy != last_py:
+                        n_seg = len(seg)
+                        if n_seg >= 4 and -0.25 < (py - seg[n_seg - 1]) < 0.25 and -0.25 < (seg[n_seg - 1] - seg[n_seg - 3]) < 0.25:
+                            seg[n_seg - 2] = px
+                            seg[n_seg - 1] = py
+                        else:
+                            seg.append(px)
+                            seg.append(py)
+                        last_px, last_py = rpx, rpy
+                previous_time = pt
+            if len(seg) >= 4:
+                segments.append(seg)
+            pool = items["series"][field]
+            n_new = len(segments)
+            prev_vis = self._chart_pool_vis[field]
+            for i in range(n_new):
+                coords = segments[i]
+                if i < len(pool):
+                    cid = pool[i]
+                    canvas.coords(cid, *coords)
+                    if i >= prev_vis:
+                        canvas.itemconfigure(cid, state="normal")
+                else:
+                    cid = canvas.create_line(*coords, fill=color, width=1.7)
+                    pool.append(cid)
+                    item_created = True
+            for i in range(n_new, prev_vis):
+                canvas.itemconfigure(pool[i], state="hidden")
+            self._chart_pool_vis[field] = n_new
         target = visible[-1][3]
         if target is not None:
-            yy = y(target)
-            canvas.create_line(left, yy, right, yy, fill="#f2c14e", width=1.5, dash=(7, 4))
-            canvas.create_text(right - 4, yy - 7, text="目标", fill="#f2c14e", anchor="e", font=("Microsoft YaHei", 9))
+            yy = bottom - (target - lo) * sy
+            canvas.coords(items["target_line"], left, yy, right, yy)
+            canvas.coords(items["target_text"], right - 4, yy - 7)
+            if not self._chart_target_visible:
+                canvas.itemconfigure(items["target_line"], state="normal")
+                canvas.itemconfigure(items["target_text"], state="normal")
+                self._chart_target_visible = True
+            if item_created:
+                canvas.tag_raise(items["target_line"])
+                canvas.tag_raise(items["target_text"])
+        elif self._chart_target_visible:
+            canvas.itemconfigure(items["target_line"], state="hidden")
+            canvas.itemconfigure(items["target_text"], state="hidden")
+            self._chart_target_visible = False
 
     def close(self):
         self.stop_chart_animation()

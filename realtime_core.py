@@ -72,14 +72,14 @@ class SharedFeed:
         if raw is None:raise RuntimeError('行情连接尚未启动')
         if self.role == 'paper' and real_active:
             # Never delay real to obtain consensus with a paper consumer.
-            if frame is not None and int(time.time()*1000)-frame['now_ms'] <= 1500:
+            if frame is not None and (((time.monotonic_ns() - frame['_mono_ns']) // 1_000_000) if '_mono_ns' in frame else (int(time.time()*1000) - frame['now_ms'])) <= 1500:
                 result = _clone(frame)
                 with _lock:
                     account = dict(_real_account) if _real_account is not None else None
                 if account is not None:
                     result['_real_account'] = account
                     return result
-            return dict(now_ms=int(time.time()*1000), round=None, book=None, reference=None,
+            return dict(now_ms=int(time.time()*1000), _mono_ns=time.monotonic_ns(), round=None, book=None, reference=None,
                         spot=None, quotes={}, connected=False, tradable=False,
                         _alignment_wait=True)
         frame = raw.snapshot(signal_max_age_seconds)

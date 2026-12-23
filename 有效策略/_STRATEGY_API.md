@@ -137,6 +137,12 @@ acct["max_order_usdt"]        # safety.py 配置的单笔金额上限 (USDT，�
 acct["daily_remaining_risk"]  # 当日距离爆仓线剩余安全额度 = max(0, daily_loss_limit + daily_realized_pnl)
 ```
 
+历史回测按策略和五分钟局的北京时间开始日单独计算。触限的成交照常结算，之后当日剩余完整局保留 `no_entry` 记录，跳过策略回调。次日重新判断，历史行情仍可回看。依赖回调维护的自定义状态在跳过期间不会更新。
+
+- `safety:daily_loss_limit` 表示已实现净亏损达到统一单日上限。
+- `strategy:daily_loss_limit` 表示达到策略可选的 `STRATEGY["max_daily_loss_usdt"]`（正数，单位 USDT，仅用于历史回测）。不填或填 `None` 时只使用统一上限。策略不能放宽统一上限。
+- `strategy:daily_budget` 表示统一日剩余额度扣除策略声明的 `daily_safety_buffer` 后已用尽或不足 `min_stake`。刚好够最低一单时仍可入场。动态仓位策略应填写所有分支中最低的入场金额。
+
 ### 4.5 因果价格、盘口、历史局与手续费视图
 - `context["price"]`：Chainlink 参考价 `PriceSeriesView`（断安全，断点后自动重新计时）。
 - `context["book"]`：`BookSeriesView`（`.current` / `.snapshots(window)` / `.spread(side)` / `.imbalance(side)` / `.order_flow_imbalance(side, window)`）。
