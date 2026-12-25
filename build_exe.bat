@@ -2,6 +2,9 @@
 setlocal EnableExtensions
 title Build BTC Simulator EXE
 
+set "NO_PAUSE=0"
+if /i "%~1"=="--nopause" set "NO_PAUSE=1"
+
 cd /d "%~dp0"
 set "SOURCE_DIR=%~dp0"
 for %%I in ("%SOURCE_DIR%..") do set "DESKTOP_DIR=%%~fI"
@@ -43,7 +46,7 @@ if errorlevel 1 (
 )
 
 echo [1/5] Checking source syntax...
-python -c "from pathlib import Path; names=('btc_simulator_gui.py','backtest_history.py','backtest_cache.py','live_simulator.py','real_trader.py','strategy_runtime.py','safety.py','software_dashboard.py','execution_model.py','realtime_core.py','live_paper_store.py','strategy_selector.py','calendar_views.py','quant_ui.py'); [compile(Path(n).read_text(encoding='utf-8-sig'),n,'exec') for n in names]"
+python -c "from pathlib import Path; names=('launcher.py','btc_simulator_gui.py','backtest_history.py','backtest_cache.py','live_simulator.py','real_trader.py','strategy_runtime.py','safety.py','software_dashboard.py','execution_model.py','realtime_core.py','live_paper_store.py','strategy_selector.py','calendar_views.py','quant_ui.py'); [compile(Path(n).read_text(encoding='utf-8-sig'),n,'exec') for n in names]"
 if errorlevel 1 goto :failed
 
 echo [2/5] Reusing incremental build cache...
@@ -58,6 +61,14 @@ echo The first build still collects dependencies. Later builds reuse this work.
 python -m PyInstaller --noconfirm --onefile --windowed --noupx ^
     --name QuantSimulator ^
     --icon "%SOURCE_DIR%assets\btc_quant_icon.ico" ^
+    --hidden-import btc_simulator_gui ^
+    --hidden-import quant_ui ^
+    --hidden-import live_simulator ^
+    --hidden-import real_trader ^
+    --hidden-import strategy_runtime ^
+    --hidden-import safety ^
+    --hidden-import execution_model ^
+    --hidden-import live_recorder ^
     --hidden-import backtest_history ^
     --hidden-import backtest_cache ^
     --hidden-import orjson ^
@@ -99,7 +110,7 @@ python -m PyInstaller --noconfirm --onefile --windowed --noupx ^
     --distpath "%DIST_DIR%" ^
     --workpath "%WORK_DIR%" ^
     --specpath "%SPEC_DIR%" ^
-    "btc_simulator_gui.py"
+    "launcher.py"
 if errorlevel 1 goto :failed_keep
 
 if not exist "%BUILT_EXE%" (
@@ -135,7 +146,7 @@ goto :copy_deferred
 echo.
 echo Packaging succeeded. The Desktop EXE has NOT been updated.
 echo Built EXE: %BUILT_EXE%
-pause
+if "%NO_PAUSE%"=="0" pause
 exit /b 2
 
 :copy_done
@@ -146,7 +157,7 @@ echo [DONE] The Desktop EXE was replaced successfully.
 echo Build cache was retained for the next update.
 echo You can now open BTC Simulator from Desktop.
 echo.
-pause
+if "%NO_PAUSE%"=="0" pause
 exit /b 0
 
 :failed_keep
@@ -158,5 +169,5 @@ echo %BUILD_ROOT%
 echo.
 echo Build failed. Read the error above.
 echo.
-pause
+if "%NO_PAUSE%"=="0" pause
 exit /b 1

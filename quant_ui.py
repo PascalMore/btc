@@ -132,21 +132,25 @@ def popup(widget, m):
     m.tk_popup(widget.winfo_rootx(),widget.winfo_rooty()+widget.winfo_height())
 
 
-def refresh_button(parent, action):
+def refresh_button(parent, action, tip='重新读取策略文件', side='right', padx=(3, 6)):
     c=tk.Canvas(parent,width=35,height=35,bg=CARD,bd=0,highlightthickness=0,cursor='hand2',takefocus=True)
-    c.pack(side='right',padx=(3,6))
+    c.pack(side=side,padx=padx)
     c.create_arc(7,7,28,28,start=49,extent=292,style='arc',width=2,outline=CYAN)
     c.create_polygon(26,5,26,14,17,14,fill=CYAN)
-    hint=tk.Label(parent,text='重新读取策略文件',font=font(13),bg=FIELD,fg=TEXT,padx=9,pady=4)
+    hint=tk.Label(parent,text=tip,font=font(13),bg=FIELD,fg=TEXT,padx=9,pady=4)
     def hover(active):
         c.configure(bg=FIELD if active else CARD)
         if active:
-            hint.place(in_=c,x=-5,rely=.5,anchor='e')
+            if side=='left':
+                hint.place(in_=c,x=40,rely=.5,anchor='w')
+            else:
+                hint.place(in_=c,x=-5,rely=.5,anchor='e')
             hint.lift()
         else:hint.place_forget()
     for seq in ('<Enter>','<FocusIn>'):c.bind(seq,lambda e:hover(True))
     for seq in ('<Leave>','<FocusOut>'):c.bind(seq,lambda e:hover(False))
     for seq in ('<ButtonRelease-1>','<Return>','<space>'):c.bind(seq,lambda e:(hover(False),action()))
+    return c
 
 
 def nav(app):
@@ -301,7 +305,6 @@ def dial(panel):
 
 
 def live(panel):
-    heading(panel.parent,'实时模拟盘',panel.live_status)
     controls=bar(panel.parent,62,vertical=7)
     label(controls,'◇   策略',16,SOFT).pack(side='left',padx=(4,15))
     panel.strategy_controls=tk.Frame(controls,bg=CARD)
@@ -400,7 +403,6 @@ def lock_art(c, message):
 
 
 def real(p):
-    heading(p.parent,'真实交易盘',p.status)
     top=bar(p.parent,72)
     p.strategy_box=ttk.Combobox(top,textvariable=p.strategy_var,state='readonly',width=10,height=10,font=font(15))
     p.strategy_box.pack(side='left',padx=(0,8),fill='x',expand=True)

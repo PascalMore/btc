@@ -1988,84 +1988,97 @@ class DesktopApp:
   ui.nav(self)
   outer=self.history_host
   self.desk_status=tk.StringVar(value='等待载入')
-  ui.heading(outer,'历史模拟盘',self.desk_status)
   controls=ui.bar(outer,104,vertical=7)
-  bar=tk.Frame(controls,bg=ui.CARD)
-  bar.pack(fill='x',pady=(1,6))
   def caption(row,text):
    ui.label(row,text,14,ui.SOFT).pack(side='left',padx=(10,7))
-  caption(bar,'数据来源')
-  source=ui.menu(bar)
-  source.add_command(label='打开本地文件…',command=self.choose)
-  source.add_command(label='刷新当前文件',command=self.reload)
-  source.add_separator()
-  source.add_command(label=self.filename.get(),state='disabled')
-  self.filename.trace_add('write',lambda *_:source.entryconfigure(3,label=self.filename.get()))
-  src=ui.button(bar,'本地文件   ▾',lambda:ui.popup(src,source),'Compact.',gap=1)
-  caption(bar,'显示范围')
-  self.period_box=ttk.Combobox(bar,textvariable=self.period,values=['全部时间','每周','单日','单局五分钟'],state='readonly',width=10,style='Compact.TCombobox',font=ui.font(14))
-  self.period_box.pack(side='left')
-  self.period_box.bind('<<ComboboxSelected>>',self.apply_range)
-  caption(bar,'定位日期')
-  self.date_box=ttk.Combobox(bar,textvariable=self.date,state='readonly',width=11,style='Compact.TCombobox',font=ui.font(14))
-  self.date_box.pack(side='left',padx=(0,6));self.date_box.bind('<<ComboboxSelected>>',self.date_changed)
-  self.previous_round_button=ui.button(bar,'◀ 上一天',lambda:self.shift(-1),'Compact.',gap=3,state='disabled')
-  self.next_round_button=ui.button(bar,'下一天 ▶',lambda:self.shift(1),'Compact.',gap=3,state='disabled')
-  range_toggle=ui.button(bar,'回测区间   ▾',lambda:toggle_range(),'Compact.',gap=6)
-  range_text=ui.label(bar,'全部数据',14,ui.SOFT,anchor='w',width=1)
-  range_text.pack(side='left',fill='x',expand=True)
-  def describe_range(*_):
-   a,b=self.backtest_range_start.get(),self.backtest_range_end.get()
-   if not a or not b:
-    a,b=next(iter(self.backtest_start_values),''),next(reversed(self.backtest_end_values),'')
-   range_text.configure(text=(a+'   至   '+b) if a and b else '全部数据')
-  def fit_range(e):
-   range_text.configure(font=ui.font(12 if e.width<258 else 14))
-  range_text.bind('<Configure>',fit_range)
-  self.describe_range=describe_range
-  for v in (self.backtest_range_start,self.backtest_range_end):v.trace_add('write',describe_range)
-  describe_range()
-  tk.Frame(controls,bg=ui.LINE,height=1).pack(fill='x')
-  strategies=tk.Frame(controls,bg=ui.CARD)
-  strategies.pack(fill='both',expand=True,pady=(6,0))
-  caption(strategies,'策略')
-  self.strategy_select_button=ui.button(strategies,'选择策略',self.open_strategy_selector,width=16,gap=1)
-  self.rebuild_backtest_selector(self.settings['profiles'],initial=True)
-  ui.button(strategies,'▶   回测所选策略',self.backtest,'Accent.',gap=13)
-  self.pause_backtest_button=ui.button(strategies,'Ⅱ   暂停回测',self.toggle_backtest_pause,gap=0,state='disabled')
-  ui.refresh_button(strategies,self.reload_strategies)
-  ui.button(strategies,'选择文件夹',self.choose_strategy_folder,'Compact.','right')
-  directory=ui.label(strategies,var=self.strategy_folder,size=14,color=ui.SOFT,width=1,anchor='e')
-  directory.pack(side='right',fill='x',expand=True,padx=(16,5))
-  range_bar=ttk.Frame(outer,padding=(8,5))
-  def toggle_range():
-   if range_bar.winfo_manager():
-    range_bar.pack_forget();range_toggle.configure(text='回测区间   ▾')
-   else:
-    range_bar.pack(fill='x',before=self.notebook,pady=(0,8));range_toggle.configure(text='回测区间   ▴')
-  ttk.Label(range_bar,text='回测区间',style='Muted.TLabel').pack(side='left')
-  ttk.Label(range_bar,text='起',style='Muted.TLabel').pack(side='left',padx=(8,3))
-  self.bt_start_date_box=ttk.Combobox(range_bar,textvariable=self.bt_start_date,state='readonly',width=10);self.bt_start_date_box.pack(side='left')
-  self.bt_start_hour_box=ttk.Combobox(range_bar,textvariable=self.bt_start_hour,state='readonly',width=3);self.bt_start_hour_box.pack(side='left',padx=2)
-  self.bt_start_minute_box=ttk.Combobox(range_bar,textvariable=self.bt_start_minute,state='readonly',width=3);self.bt_start_minute_box.pack(side='left')
-  ttk.Label(range_bar,text='至',style='Muted.TLabel').pack(side='left',padx=(8,3))
-  self.bt_end_date_box=ttk.Combobox(range_bar,textvariable=self.bt_end_date,state='readonly',width=10);self.bt_end_date_box.pack(side='left')
-  self.bt_end_hour_box=ttk.Combobox(range_bar,textvariable=self.bt_end_hour,state='readonly',width=3);self.bt_end_hour_box.pack(side='left',padx=2)
-  self.bt_end_minute_box=ttk.Combobox(range_bar,textvariable=self.bt_end_minute,state='readonly',width=3);self.bt_end_minute_box.pack(side='left')
+
+  # Row 1: always-visible backtest range + right-aligned data source controls (aligned with Row 2).
+  range_row=tk.Frame(controls,bg=ui.CARD)
+  range_row.pack(fill='x',pady=(1,5))
+  caption(range_row,'回测区间')
+  ui.label(range_row,'起',14,ui.SOFT).pack(side='left',padx=(0,4))
+  self.bt_start_date_box=ttk.Combobox(range_row,textvariable=self.bt_start_date,state='readonly',width=10,style='Compact.TCombobox',font=ui.font(14));self.bt_start_date_box.pack(side='left')
+  self.bt_start_hour_box=ttk.Combobox(range_row,textvariable=self.bt_start_hour,state='readonly',width=3,style='Compact.TCombobox',font=ui.font(14));self.bt_start_hour_box.pack(side='left',padx=2)
+  self.bt_start_minute_box=ttk.Combobox(range_row,textvariable=self.bt_start_minute,state='readonly',width=3,style='Compact.TCombobox',font=ui.font(14));self.bt_start_minute_box.pack(side='left')
+  ui.label(range_row,'至',14,ui.SOFT).pack(side='left',padx=(8,4))
+  self.bt_end_date_box=ttk.Combobox(range_row,textvariable=self.bt_end_date,state='readonly',width=10,style='Compact.TCombobox',font=ui.font(14));self.bt_end_date_box.pack(side='left')
+  self.bt_end_hour_box=ttk.Combobox(range_row,textvariable=self.bt_end_hour,state='readonly',width=3,style='Compact.TCombobox',font=ui.font(14));self.bt_end_hour_box.pack(side='left',padx=2)
+  self.bt_end_minute_box=ttk.Combobox(range_row,textvariable=self.bt_end_minute,state='readonly',width=3,style='Compact.TCombobox',font=ui.font(14));self.bt_end_minute_box.pack(side='left')
   self.bt_start_date_box.bind('<<ComboboxSelected>>',lambda event:self.boundary_changed('start','date'))
   self.bt_start_hour_box.bind('<<ComboboxSelected>>',lambda event:self.boundary_changed('start','hour'))
   self.bt_start_minute_box.bind('<<ComboboxSelected>>',lambda event:self.boundary_changed('start','minute'))
   self.bt_end_date_box.bind('<<ComboboxSelected>>',lambda event:self.boundary_changed('end','date'))
   self.bt_end_hour_box.bind('<<ComboboxSelected>>',lambda event:self.boundary_changed('end','hour'))
   self.bt_end_minute_box.bind('<<ComboboxSelected>>',lambda event:self.boundary_changed('end','minute'))
-  ttk.Button(range_bar,text='应用范围',command=self.apply_backtest_range).pack(side='left',padx=(8,3))
-  ttk.Button(range_bar,text='使用当前显示范围',command=self.use_view_as_backtest_range).pack(side='left',padx=3)
-  ttk.Button(range_bar,text='全部数据',command=self.clear_backtest_range).pack(side='left',padx=3)
-  ttk.Label(range_bar,text='日 / 时 / 5分钟',style='Muted.TLabel').pack(side='left',padx=7)
+  ui.button(range_row,'应用范围',self.apply_backtest_range,'Compact.',gap=2)
+  ui.button(range_row,'使用当前显示范围',self.use_view_as_backtest_range,'Compact.',gap=2)
+  ui.button(range_row,'全部数据',self.clear_backtest_range,'Compact.',gap=2)
+  ui.refresh_button(range_row,self.reload,tip='刷新当前数据文件',side='right',padx=(3,6))
+  ui.button(range_row,'选择数据文件',self.choose,'Compact.','right',width=12)
+  data_range_label=ui.label(range_row,'等待载入数据',14,ui.CYAN,width=1,anchor='e')
+  data_range_label.pack(side='right',fill='x',expand=True,padx=(12,5))
+  _data_tip=tk.Label(range_row,text='',font=ui.font(12),bg=ui.FIELD,fg=ui.TEXT,padx=8,pady=3)
+  def _show_data_tip(active):
+   parts=[]
+   path_txt=self.filename.get().strip()
+   if path_txt:
+    parts.append(path_txt)
+   full_a=next(iter(self.backtest_start_values),'')
+   full_b=next(reversed(self.backtest_end_values),'')
+   sel_a=self.backtest_range_start.get()
+   sel_b=self.backtest_range_end.get()
+   if full_a and full_b:
+    parts.append(f'数据范围：{full_a} ~ {full_b}')
+   if sel_a and sel_b and (sel_a!=full_a or sel_b!=full_b):
+    parts.append(f'当前回测：{sel_a} ~ {sel_b}')
+   if active and parts:
+    _data_tip.configure(text='  |  '.join(parts))
+    _data_tip.place(in_=data_range_label,relx=1.0,rely=0.5,x=-6,anchor='e')
+    _data_tip.lift()
+   else:
+    _data_tip.place_forget()
+  data_range_label.bind('<Enter>',lambda e:_show_data_tip(True))
+  data_range_label.bind('<Leave>',lambda e:_show_data_tip(False))
 
-  for w in range_bar.winfo_children():
-   if isinstance(w,ttk.Button):w.configure(style='Compact.TButton')
-   elif isinstance(w,ttk.Combobox):w.configure(style='Compact.TCombobox',font=ui.font(14))
+  _data_label_width=[600]
+  def _short_ts(s):
+   return s[5:] if len(s)>=16 and s[4]=='-' and s[7]=='-' else s
+  def describe_range(*_):
+   full_a=next(iter(self.backtest_start_values),'')
+   full_b=next(reversed(self.backtest_end_values),'')
+   if full_a and full_b:
+    w=_data_label_width[0]
+    if w>=390:
+     data_range_label.configure(text=f'数据范围：{full_a}  ~  {full_b}',font=ui.font(14),fg=ui.CYAN)
+    elif w>=240:
+     data_range_label.configure(text=f'{_short_ts(full_a)} ~ {_short_ts(full_b)}',font=ui.font(12),fg=ui.CYAN)
+    else:
+     data_range_label.configure(text=f'至 {_short_ts(full_b)}',font=ui.font(12),fg=ui.CYAN)
+   else:
+    data_range_label.configure(text='等待载入数据',font=ui.font(14),fg=ui.MUTED)
+  def fit_range(e):
+   _data_label_width[0]=e.width
+   describe_range()
+  data_range_label.bind('<Configure>',fit_range)
+  self.describe_range=describe_range
+  for v in (self.backtest_range_start,self.backtest_range_end,self.filename):
+   v.trace_add('write',describe_range)
+  describe_range()
+
+  tk.Frame(controls,bg=ui.LINE,height=1).pack(fill='x')
+
+  # Row 2: strategy selection, run/pause controls, and strategy folder.
+  strategies=tk.Frame(controls,bg=ui.CARD)
+  strategies.pack(fill='both',expand=True,pady=(5,0))
+  caption(strategies,'策略')
+  self.strategy_select_button=ui.button(strategies,'选择策略',self.open_strategy_selector,width=16,gap=1)
+  self.rebuild_backtest_selector(self.settings['profiles'],initial=True)
+  ui.button(strategies,'▶   回测所选策略',self.backtest,'Accent.',gap=13)
+  self.pause_backtest_button=ui.button(strategies,'Ⅱ   暂停回测',self.toggle_backtest_pause,gap=0,state='disabled')
+  ui.refresh_button(strategies,self.reload_strategies)
+  ui.button(strategies,'选择文件夹',self.choose_strategy_folder,'Compact.','right',width=12)
+  directory=ui.label(strategies,var=self.strategy_folder,size=14,color=ui.SOFT,width=1,anchor='e')
+  directory.pack(side='right',fill='x',expand=True,padx=(12,5))
   footer_host,footer=ui.card(outer,vertical=8)
   footer_host.configure(height=58)
   footer_host.pack(side='bottom',fill='x',pady=(10,0))
@@ -2084,14 +2097,24 @@ class DesktopApp:
   ttk.Label(self.chart_tab,textvariable=self.cursor,style='Muted.TLabel',padding=5).pack(side='bottom',fill='x')
   self.canvas=tk.Canvas(self.chart_tab,background=ui.CARD,highlightthickness=1,highlightbackground=ui.LINE);self.canvas.pack(fill='both',expand=True)
   # A normal packed toolbar owns its height; no widgets overlay the canvas.
-  self.chart_controls=ttk.Frame(self.chart_tab,padding=(6,2))
+  self.chart_controls=ttk.Frame(self.chart_tab,padding=(6,3))
   self.chart_controls.pack(side='top',fill='x',before=self.canvas)
+  ttk.Label(self.chart_controls,text='显示范围').pack(side='left',padx=(0,5))
+  self.period_box=ttk.Combobox(self.chart_controls,textvariable=self.period,values=['全部时间','每周','单日','单局五分钟'],state='readonly',width=10,style='Compact.TCombobox',font=ui.font(14))
+  self.period_box.pack(side='left')
+  self.period_box.bind('<<ComboboxSelected>>',self.apply_range)
+  ttk.Label(self.chart_controls,text='定位日期').pack(side='left',padx=(10,5))
+  self.date_box=ttk.Combobox(self.chart_controls,textvariable=self.date,state='readonly',width=11,style='Compact.TCombobox',font=ui.font(14))
+  self.date_box.pack(side='left',padx=(0,6));self.date_box.bind('<<ComboboxSelected>>',self.date_changed)
+  self.previous_round_button=ui.button(self.chart_controls,'◀ 上一天',lambda:self.shift(-1),'Compact.',gap=3,state='disabled')
+  self.next_round_button=ui.button(self.chart_controls,'下一天 ▶',lambda:self.shift(1),'Compact.',gap=3,state='disabled')
+  tk.Frame(self.chart_controls,bg=ui.LINE,width=1,height=22).pack(side='left',padx=(9,10))
   ttk.Label(self.chart_controls,text='查看策略').pack(side='left')
-  self.chart_strategy_box=ttk.Combobox(self.chart_controls,textvariable=self.strategy,values=[p['name'] for p in self.settings['profiles']],state='readonly',width=30,style='Compact.TCombobox')
+  self.chart_strategy_box=ttk.Combobox(self.chart_controls,textvariable=self.strategy,values=[p['name'] for p in self.settings['profiles']],state='readonly',width=26,style='Compact.TCombobox')
   self.chart_strategy_box.pack(side='left',padx=(6,12))
   self.chart_strategy_box.bind('<<ComboboxSelected>>',lambda event:self.show_result())
   for text,color in [('▲ 买涨  ■ 卖涨','#2563eb'),('▼ 买跌  ■ 卖跌','#c598ff'),('◆ 结算','#64748b')]:
-   tk.Label(self.chart_controls,text=text,bg='#091828',fg=color,font=('Microsoft YaHei UI',9)).pack(side='left',padx=(0,12))
+   tk.Label(self.chart_controls,text=text,bg='#091828',fg=color,font=('Microsoft YaHei UI',9)).pack(side='left',padx=(0,10))
   self.canvas.bind('<Map>',lambda event:self.draw())
   self.canvas.bind('<Configure>',lambda e:self.draw());self.canvas.bind('<Motion>',self.hover);self.canvas.bind('<MouseWheel>',self.wheel)
   self.canvas.bind('<Button-4>',lambda e:self.linux_wheel(e,1));self.canvas.bind('<Button-5>',lambda e:self.linux_wheel(e,-1))

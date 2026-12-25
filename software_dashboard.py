@@ -503,7 +503,6 @@ def make_live_panel(Base, PaperSession, timezone):
                     self.live_status.set('启动失败；未发送真实订单')
                     self.add_log('模拟启动失败：%s'%error)
                     return
-                self.open_board()
                 self.live_status.set('运行中｜完整记录持续保存到模拟账本')
 
         def _rows(self):
