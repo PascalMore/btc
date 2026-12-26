@@ -27,6 +27,27 @@ from scipy import stats, signal, optimize
 
 ## 2. 策略文件结构
 
+### 2.1 新增策略的系列与命名
+
+新增策略入口放在 `有效策略/` 顶层，按下表选择系列。保留已有编号，不因新增或淘汰策略整体重排。
+
+| 系列 | 类别 | 归类规则 |
+|---|---|---|
+| A、B、C | 分时段专用策略 | 按北京时间的开仓时段归类。A 为 02:30–11:30，B 为 11:30–21:30，C 为 21:30–次日 02:30。含起点，不含终点。 |
+| D–O、Q–V | 普通正交策略 | 同一原理沿用原系列并更新版本。D–K 已规划给已有原理，新增独立原理从 L 起依次选用空闲字母，跳过 P。 |
+| P | 核心有效池 | 只收录已验证并选定使用的策略池。 |
+| W | 机器学习 | 机器学习及深度学习策略统一放在 W 系列。 |
+| X、Y、Z | 分级复合策略 | X 为单策略组合，Y 为一级组合的再组合，Z 为二级组合的再组合。 |
+| 旧 | 历史策略 | 保留原编号，归档入口以“旧”开头。 |
+
+新策略按 `系列字母主版本.次版本_策略名称.py` 命名。文件名去掉 `.py` 后应与 `STRATEGY["name"]` 一致。选择窗口优先按 `series` 分组。
+
+分时段策略在名称中注明时段。以 `A6.0_A段_示例策略.py` 为例，`series` 填 `"A"`，`version` 填 `"6.0"`。
+
+新建前先核对现有文件和策略名称。遇到沿用旧编号的文件时不要覆盖，也不要自动改动组合成员的引用。
+
+### 2.2 入口与函数
+
 文件名以 `_` 开头不会被作为策略加载。每个策略文件必须提供：
 
 ```python
@@ -125,23 +146,31 @@ None
   - `.current` / `.at(seconds_ago)` / `.change(seconds)` / `.slope(window_seconds)`
   - `.mean(window)` / `.std(window)` / `.zscore(window)` / `.realized_volatility(window_seconds)`
 
-### 4.4 【v3 新增】真实账户与日内风控快照（三盘完全一致）
+### 4.4 【v3 新增】真实账户与三层统一风控快照（三盘完全一致）
 策略**不再需要**自己用 `rounds.at_elapsed()` 猜历史盈亏（彻底消除滑点估算漂移与卡顿）：
 ```python
 acct = context["account"]
-acct["available_cash"]        # 当前可用现金 (USDT)
-acct["daily_realized_pnl"]    # 北京时间当日真实已实现净盈亏 (USDT，含真实滑点与手续费)
-acct["total_realized_pnl"]    # 本次会话累计已实现净盈亏 (USDT)
-acct["daily_loss_limit"]      # safety.py 配置的单日亏损上限 (USDT，可能为 None)
-acct["max_order_usdt"]        # safety.py 配置的单笔金额上限 (USDT，可能为 None)
-acct["daily_remaining_risk"]  # 当日距离爆仓线剩余安全额度 = max(0, daily_loss_limit + daily_realized_pnl)
+acct["available_cash"]              # 当前可用现金 (USDT)
+acct["daily_realized_pnl"]          # 北京时间当日真实已实现净盈亏 (USDT，含真实滑点与手续费)
+acct["total_realized_pnl"]          # 本次会话累计已实现净盈亏 (USDT)
+acct["daily_loss_limit"]            # safety.py 配置的单日亏损上限 (USDT，当前默认 None 已取消 5U 按日限制)
+acct["max_order_usdt"]              # safety.py 配置的单笔金额上限 (USDT，当前 5.0)
+acct["daily_remaining_risk"]        # 当日距离日限额剩余额度；daily_loss_limit 为 None 时为 None
+acct["consecutive_loss_limit"]      # 连亏影子观察触发笔数（当前 4）
+acct["loss_streak_reset_minutes"]   # 两笔亏损间隔超此时长自动清零连亏（分钟，当前 120）
+acct["shadow_recovery_wins"]        # 影子观察恢复所需虚拟盈利局数（当前 1）
+acct["max_peak_drawdown_usdt"]      # 峰值回撤硬熔断上限（USDT，当前 30.0，需人工排查重置）
+acct["consecutive_losses"]          # 当前密集连续亏损笔数
+acct["shadow_pause"]                # 是否处于引擎托管的影子观察模式（停止真下单）
+acct["shadow_wins"]                 # 影子观察期间已累计虚拟盈利局数
+acct["peak_drawdown"]               # 当前相对累计净利峰值的已实现回撤 (USDT)
+acct["peak_drawdown_halted"]        # 是否已触发峰值回撤硬熔断
 ```
 
-历史回测按策略和五分钟局的北京时间开始日单独计算。触限的成交照常结算，之后当日剩余完整局保留 `no_entry` 记录，跳过策略回调。次日重新判断，历史行情仍可回看。依赖回调维护的自定义状态在跳过期间不会更新。
-
-- `safety:daily_loss_limit` 表示已实现净亏损达到统一单日上限。
-- `strategy:daily_loss_limit` 表示达到策略可选的 `STRATEGY["max_daily_loss_usdt"]`（正数，单位 USDT，仅用于历史回测）。不填或填 `None` 时只使用统一上限。策略不能放宽统一上限。
-- `strategy:daily_budget` 表示统一日剩余额度扣除策略声明的 `daily_safety_buffer` 后已用尽或不足 `min_stake`。刚好够最低一单时仍可入场。动态仓位策略应填写所有分支中最低的入场金额。
+默认三层统一风控（历史回测、实时纸面盘、真实交易盘一致，全部由风控引擎自动执行，无需策略配合）：
+1. **单笔/单局上限**：`max_order_usdt = 5.0`、`max_round_gross_usdt = 5.0`，防策略 Bug 与单局失控。
+2. **密集连亏影子观察（自动恢复）**：`safety:shadow_pause` —— 连续亏损 4 笔（两笔亏损间隔 ≥ 2 小时自动清零，避免跨时段/隔夜假连亏）后暂停真实/账本下单，由引擎后台继续跑虚拟影子单；一旦虚拟盈利 1 局自动恢复正常交易（`safety:shadow_recovered`）。
+3. **峰值回撤硬熔断**：`safety:peak_drawdown_limit` —— 累计已实现净利相对峰值回撤达到 30U 时锁定新开仓，需人工排查后重置（真实盘状态持久化于 SQLite `risk_tracker` 表）。
 
 ### 4.5 因果价格、盘口、历史局与手续费视图
 - `context["price"]`：Chainlink 参考价 `PriceSeriesView`（断安全，断点后自动重新计时）。

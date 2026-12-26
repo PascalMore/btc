@@ -538,20 +538,39 @@ def prepare_strategy_state(state, segment_id):
     return state
 
 
-def build_account_context(available_cash, daily_realized_pnl, total_realized_pnl, limits=None):
+def build_account_context(available_cash, daily_realized_pnl, total_realized_pnl, limits=None, risk_state=None, now_ms=None):
     """Unified causal account & risk snapshot shared by history, live paper, and real trading."""
     limits = limits or {}
-    daily_limit = limits.get("max_daily_loss_usdt")
+    rs = risk_state or {}
     max_order = limits.get("max_order_usdt")
+    k_lim = limits.get("consecutive_loss_limit")
+    reset_min = limits.get("loss_streak_reset_minutes")
+    shadow_req = limits.get("shadow_recovery_wins")
+    cd_min = limits.get("loss_cooldown_minutes")
+    cd_until = rs.get("cooldown_until_ms")
+    dd_cap = limits.get("max_peak_drawdown_usdt")
     daily_pnl = float(daily_realized_pnl or 0.0)
-    remaining_risk = max(0.0, float(daily_limit) + daily_pnl) if finite(daily_limit) else None
+    peak_dd = float(rs.get("current_drawdown", rs.get("peak_drawdown", 0.0)) or 0.0)
+    in_cooldown = bool(finite(cd_until) and finite(now_ms) and float(now_ms) < float(cd_until))
     return {
         "available_cash": float(available_cash) if finite(available_cash) else 0.0,
         "daily_realized_pnl": daily_pnl,
         "total_realized_pnl": float(total_realized_pnl or 0.0),
-        "daily_loss_limit": float(daily_limit) if finite(daily_limit) else None,
+        "daily_loss_limit": None,
         "max_order_usdt": float(max_order) if finite(max_order) else None,
-        "daily_remaining_risk": remaining_risk,
+        "daily_remaining_risk": None,
+        "consecutive_loss_limit": int(k_lim) if finite(k_lim) else None,
+        "loss_streak_reset_minutes": float(reset_min) if finite(reset_min) else None,
+        "shadow_recovery_wins": int(shadow_req) if finite(shadow_req) else None,
+        "loss_cooldown_minutes": float(cd_min) if finite(cd_min) else None,
+        "cooldown_until_ms": int(cd_until) if finite(cd_until) else None,
+        "in_loss_cooldown": in_cooldown,
+        "max_peak_drawdown_usdt": float(dd_cap) if finite(dd_cap) else None,
+        "consecutive_losses": int(rs.get("consecutive_losses", 0) or 0),
+        "shadow_pause": bool(rs.get("shadow_pause", False)),
+        "shadow_wins": int(rs.get("shadow_wins", 0) or 0),
+        "peak_drawdown": peak_dd,
+        "peak_drawdown_halted": bool(rs.get("peak_drawdown_halted", False)),
     }
 
 

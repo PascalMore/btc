@@ -508,22 +508,25 @@ def make_live_panel(Base, PaperSession, timezone):
         def _rows(self):
             rows=[]
             for name,session in self.accounts.items():
-                floating=session.last_mark if session.position else 0.
+                is_shadow_pos=bool(session.position and session.position.get('shadow'))
+                floating=0. if is_shadow_pos else (session.last_mark if session.position else 0.)
                 total=session.realized+floating if _number(floating) else None
-                limit=(getattr(session.safety,'LIMITS',{}) if session.safety else {}).get('max_daily_loss_usdt')
-                status='单日爆仓' if _number(limit) and session.daily_realized<=-limit+1e-9 else '运行中' if self.running else '已暂停'
+                tracker=getattr(session,'risk_tracker',None) or {}
+                budget=session.entry_status or {}
+                status='回撤熔断' if tracker.get('peak_drawdown_halted') else '运行中' if self.running else '已暂停'
                 if status=='运行中' and self.last_snapshot:
                     info=self.last_snapshot.get('round') or {}
                     if not session.warmup_status(self.last_snapshot['now_ms'],info.get('start'))[4]:status='预热'
-                budget=session.entry_status or {}
-                if budget.get('blocked') and status=='运行中':status='额度不足'
+                if status=='运行中' and (tracker.get('shadow_pause') or budget.get('reason')=='shadow_pause'):
+                    status='影子观察'
+                elif budget.get('blocked') and status=='运行中':
+                    status='回撤熔断' if budget.get('reason')=='peak_drawdown_limit' else '额度不足'
                 count=len(session.closed_trades)
-                triggers=getattr(session,'_day_liquidations',{})
-                last=getattr(session.closed_trades,'last',None)
-                if status=='单日爆仓' and session.daily_key not in triggers and last:
-                    triggers[session.daily_key]=(datetime.fromtimestamp(last['exit_ms']/1000,timezone).strftime('%H:%M:%S'),-session.daily_realized)
-                    session._day_liquidations=triggers
-                trigger,loss=triggers.get(session.daily_key,('',None))
+                trigger,loss='',None
+                if status=='回撤熔断' and tracker.get('halt_ms'):
+                    trigger=datetime.fromtimestamp(tracker['halt_ms']/1000,timezone).strftime('%H:%M:%S')
+                    loss=tracker.get('halt_drawdown')
+                pos_text=('影子涨' if session.position['side']=='up' else '影子跌')+' %.2fU'%session.position['cost'] if is_shadow_pos else ('涨' if session.position['side']=='up' else '跌')+' %.2fU'%session.position['cost'] if session.position else '—'
                 rows.append(dict(strategy=name,known_net_profit=total,realized_pnl=session.realized,
                                  unrealized_pnl=floating,closed_rounds=count,winning_rounds=session.wins,losing_rounds=session.losses,
                                  win_rate=session.wins/count if count else None,max_realized_drawdown=session.max_drawdown,
@@ -532,7 +535,7 @@ def make_live_panel(Base, PaperSession, timezone):
                                  day_uncertain=session.unresolved_by_day.get(session.daily_key,0),liquidation_time=trigger,liquidation_loss=loss,
                                  daily_realized=session.daily_realized,cash=session.cash,fees_usdt=session.fees_usdt,unresolved=session.unresolved_count,
                                  position=copy.deepcopy(session.position),pending=copy.deepcopy(session.pending),
-                                 position_text=('涨' if session.position['side']=='up' else '跌')+' %.2fU'%session.position['cost'] if session.position else '—'))
+                                 position_text=pos_text))
             return rows
 
         def _persist_frame(self,stamp,force=False):
@@ -567,7 +570,7 @@ def make_live_panel(Base, PaperSession, timezone):
                             strategy_started=time.perf_counter()
                             for event in session.update(snapshot):
                                 self.store.record_event(self.paper_session_id,name,event)
-                                if event.get('kind') in ('buy','sell','settlement','blocked','error','unresolved','risk_status','cancel'):
+                                if event.get('kind') in ('buy','sell','settlement','blocked','error','unresolved','risk_status','cancel','shadow_buy','shadow_sell','shadow_settlement'):
                                     self.messages.put(('paper_event','[%s] %s'%(name,event['text'])))
                             # Only current-round reentry guards belong in RAM.
                             current=(snapshot.get('round') or {}).get('id')
@@ -608,10 +611,15 @@ def make_live_panel(Base, PaperSession, timezone):
                 today=datetime.now(timezone).strftime('%Y-%m-%d')
                 for session in self.accounts.values():
                     session.daily_key=today;session.daily_realized=0.
-                    getattr(session,'_day_liquidations',{}).pop(today,None)
+                    t=getattr(session,'risk_tracker',None)
+                    if isinstance(t,dict):
+                        tot=float(t.get('total_realized_pnl',0.0))
+                        t.update(peak_realized_pnl=tot,current_drawdown=0.0,consecutive_losses=0,
+                                 last_loss_ms=None,shadow_pause=False,shadow_wins=0,
+                                 peak_drawdown_halted=False,halt_ms=None,halt_drawdown=None)
                 self.saved_daily=None;self.save_daily_risk()
                 self._persist_frame(int(time.time()*1000),force=True)
-                self.add_log('已重置今日模拟额度；原会话记录保留')
+                self.add_log('已重置模拟风控状态；原会话记录保留')
 
         def tick(self):
             try:

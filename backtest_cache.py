@@ -862,9 +862,9 @@ def strategy_run_key(db_key, config, profile, first_round_token, aux_sig):
             "beijing_hours": sorted(config.get("beijing_hours") or []),
             "data_quality_revision": config.get("data_quality_revision"),
             "execution_model_revision": 2,
-            "daily_stop_revision": 1,
+            "daily_stop_revision": 6,
             "trade_gap_revision": 2,
-            "profile_day_limits": [profile.get(k) for k in ("max_daily_loss_usdt", "min_stake", "daily_safety_buffer")],
+            "profile_min_stake": profile.get("min_stake"),
             "cache_version": CACHE_VERSION,
         }
     )

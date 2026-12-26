@@ -177,7 +177,7 @@ def nav(app):
         b.pack(fill='both',expand=True)
         app.nav_items[mode]=(b,line)
     settings=menu(head)
-    settings.add_command(label='选择策略文件夹…',command=app.choose_strategy_folder)
+    settings.add_command(label='文件选择…',command=app.open_file_picker)
     settings.add_command(label='使用说明',command=app.help)
     gear=tk.Button(head,text='⚙',font=('Segoe UI Symbol',-24),bg=NAV,fg=SOFT,
                    activebackground=NAV,activeforeground=CYAN,relief='flat',bd=0,cursor='hand2',
@@ -310,7 +310,7 @@ def live(panel):
     panel.strategy_controls=tk.Frame(controls,bg=CARD)
     panel.strategy_controls.pack(side='left')
     panel.end_btn=button(controls,'×   结束本次',panel.end_session,'End.','right')
-    panel.reset_risk_btn=button(controls,'↻   重置今日额度',panel.reset_daily_risk,'','right')
+    panel.reset_risk_btn=button(controls,'↻   重置风控状态',panel.reset_daily_risk,'','right')
     panel.stop_btn=button(controls,'□   停止',panel.stop,'Accent.','right',state='disabled')
     panel.start_btn=button(controls,'▶   开始实时模拟',panel.start,'Accent.','right')
     warmup(panel,'Live')
@@ -433,9 +433,12 @@ def real(p):
     limits=tk.Frame(account,bg=CARD)
     limits.pack(fill='both',expand=True)
     limits.columnconfigure(1,weight=1)
-    for j,(title,value) in enumerate(zip(('单笔上限','单局累计上限','单日亏损停盘','最大滑点'),
-            ['%.2f  U'%p.config[k] for k in ('max_order_usdt','max_round_usdt','daily_loss_limit')]+
-            ['%.2f%%'%(p.config['slippage_bps']/100)])):
+    for j,(title,value) in enumerate((
+            ('单笔上限','%.2f  U'%p.config['max_order_usdt']),
+            ('单局累计上限','%.2f  U'%p.config['max_round_usdt']),
+            ('连亏影子熔断','%d 笔 / 虚拟赢 %d 局'%(p.config['consecutive_loss_limit'],p.config['shadow_recovery_wins'])),
+            ('峰值回撤停盘','%.2f  U'%p.config['max_peak_drawdown_usdt']),
+            ('最大滑点','%.2f%%'%(p.config['slippage_bps']/100)))):
         limits.rowconfigure(j,weight=1)
         label(limits,title,16,SOFT).grid(row=j,column=0,sticky='w')
         label(limits,value,17).grid(row=j,column=1,sticky='e')
@@ -494,6 +497,30 @@ def banner(win, title, accent=CYAN):
 
 
 class Dialogs:
+    def __init__(self):
+        self._notices=[]
+        self._notice_window=None
+
+    def post(self,level,title,message):
+        """Queue a background result notification, never a confirmation."""
+        accent={'info':CYAN,'warning':AMBER,'error':DOWN}[level]
+        self._notices.append((title,message,accent))
+        if len(self._notices)==1:
+            self.root.after_idle(self._show_notice)
+
+    def _show_notice(self):
+        # On Windows a minimized owner may have coordinates (-32000, -32000).
+        # Wait for restore before positioning a transient or accepting input.
+        root=self.root
+        if (root.state() in ('iconic','withdrawn') or not root.winfo_viewable()
+                or root.grab_current() is not None
+                or (self._notice_window is not None and self._notice_window.winfo_exists())):
+            root.after(250,self._show_notice)
+            return
+        self._notice_window=self._open(*self._notices.pop(0),notice=True)
+        if self._notices:
+            root.after(250,self._show_notice)
+
     def showinfo(self,title,message,**kw):
         return self._open(title,message,CYAN,**kw)
 
@@ -506,7 +533,7 @@ class Dialogs:
     def askyesno(self,title,message,**kw):
         return self._open(title,message,AMBER,confirm=True,**kw)
 
-    def _open(self,title,message,accent,parent=None,confirm=False,trade=False):
+    def _open(self,title,message,accent,parent=None,confirm=False,trade=False,notice=False):
         owner=(parent or self.root).winfo_toplevel()
         previous=owner.grab_current()
         if previous is not None:owner=previous.winfo_toplevel()
@@ -553,6 +580,8 @@ class Dialogs:
         y=owner.winfo_rooty()+(owner.winfo_height()-h)//2
         win.geometry(f'{w}x{h}+{max(0,x)}+{max(0,y)}')
         win.deiconify()
+        if notice and not confirm and not trade:
+            return win
         win.grab_set()
         default.focus_set()
         try:win.wait_window()

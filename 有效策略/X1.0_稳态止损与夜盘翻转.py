@@ -4,8 +4,8 @@ from pathlib import Path
 
 ENABLED = True
 POOL_MEMBERS = [
-    {"id": "B2.0", "file": "B2.0_稳态路径止损.py"},
-    {"id": "E1.0", "file": "E1.0_夜盘翻转衰竭旗舰.py"},
+    {"id": "E2.0", "file": "E2.0_稳态路径止损.py"},
+    {"id": "F1.0", "file": "F1.0_夜盘翻转衰竭旗舰.py"},
 ]
 
 POOL_CONFIG = {
@@ -13,8 +13,8 @@ POOL_CONFIG = {
     "name": "X1.0_稳态止损与夜盘翻转",
     "series": "X",
     "version": "1.0",
-    "source_family": "X_B2_0_E1_0",
-    "family_principle": "B2.0 + E1.0，稳态止损与夜盘翻转",
+    "source_family": "X_E2_0_F1_0",
+    "family_principle": "E2.0 + F1.0，稳态止损与夜盘翻转",
     "engine_revision": "一级复合，共享预算，同向单笔，反向否决，原成员退出",
     "consensus_boost": 1.0,
     "daily_safety_buffer": 0.5,

@@ -736,10 +736,37 @@ class RealLedger:
               status TEXT NOT NULL, filled_shares REAL, maker_amount REAL, taker_amount REAL, error TEXT
             );
             CREATE TABLE IF NOT EXISTS daily_risk(day TEXT PRIMARY KEY, realized_pnl REAL NOT NULL DEFAULT 0);
+            CREATE TABLE IF NOT EXISTS risk_tracker(
+              id INTEGER PRIMARY KEY CHECK(id=1),
+              total_realized_pnl REAL NOT NULL DEFAULT 0,
+              peak_realized_pnl REAL NOT NULL DEFAULT 0,
+              max_drawdown REAL NOT NULL DEFAULT 0,
+              consecutive_losses INTEGER NOT NULL DEFAULT 0,
+              last_loss_ms INTEGER,
+              shadow_pause INTEGER NOT NULL DEFAULT 0,
+              shadow_wins INTEGER NOT NULL DEFAULT 0,
+              peak_drawdown_halted INTEGER NOT NULL DEFAULT 0,
+              updated_at TEXT
+            );
             """)
+            existing_cols = {r[1] for r in db.execute("PRAGMA table_info(risk_tracker)").fetchall()}
+            for col_name, col_def in (
+                ("last_loss_ms", "INTEGER"),
+                ("shadow_pause", "INTEGER NOT NULL DEFAULT 0"),
+                ("shadow_wins", "INTEGER NOT NULL DEFAULT 0"),
+            ):
+                if col_name not in existing_cols:
+                    db.execute(f"ALTER TABLE risk_tracker ADD COLUMN {col_name} {col_def}")
+            row = db.execute("SELECT id FROM risk_tracker WHERE id=1").fetchone()
+            if row is None:
+                tot = float(db.execute("SELECT COALESCE(SUM(realized_pnl),0) FROM daily_risk").fetchone()[0])
+                db.execute("""INSERT INTO risk_tracker(id,total_realized_pnl,peak_realized_pnl,max_drawdown,
+                  consecutive_losses,last_loss_ms,shadow_pause,shadow_wins,peak_drawdown_halted,updated_at)
+                  VALUES(1,?,?,0,0,NULL,0,0,0,?)""", (tot, tot, datetime.now(TZ).isoformat()))
             db.commit()
         finally:
             db.close()
+        self.last_risk_events = {}
 
     def connect(self):
         return sqlite3.connect(str(self.path), timeout=10)
@@ -767,24 +794,104 @@ class RealLedger:
             db.close()
         return float(row[0]) if row else 0.0
 
-    def add_pnl(self, pnl):
+    def _load_tracker_row(self, db):
+        row = db.execute("""SELECT total_realized_pnl, peak_realized_pnl, max_drawdown,
+            consecutive_losses, last_loss_ms, shadow_pause, shadow_wins, peak_drawdown_halted
+            FROM risk_tracker WHERE id=1""").fetchone()
+        if row is None:
+            tot = float(db.execute("SELECT COALESCE(SUM(realized_pnl),0) FROM daily_risk").fetchone()[0])
+            return central_safety.new_risk_tracker(tot, tot)
+        total, peak, max_dd, streak, last_loss_ms, shadow_pause, shadow_wins, halted = row
+        total = float(total or 0.0)
+        peak = max(float(peak if peak is not None else total), total)
+        cur_dd = max(0.0, peak - total)
+        return {
+            "total_realized_pnl": total,
+            "peak_realized_pnl": peak,
+            "current_drawdown": cur_dd,
+            "max_drawdown": max(float(max_dd or 0.0), cur_dd),
+            "consecutive_losses": int(streak or 0),
+            "last_loss_ms": int(last_loss_ms) if last_loss_ms is not None else None,
+            "shadow_pause": bool(shadow_pause),
+            "shadow_wins": int(shadow_wins or 0),
+            "peak_drawdown_halted": bool(halted),
+            "cooldown_count": 0,
+        }
+
+    def add_pnl(self, pnl, exit_ms=None, count_streak=True, streak_pnl=None):
         day = datetime.now(TZ).strftime("%Y-%m-%d")
+        now_ms = int(exit_ms) if exit_ms is not None else int(time.time() * 1000)
         db = self.connect()
         try:
             db.execute("""INSERT INTO daily_risk(day,realized_pnl) VALUES(?,?)
               ON CONFLICT(day) DO UPDATE SET realized_pnl=realized_pnl+excluded.realized_pnl""", (day, float(pnl)))
+            tracker = self._load_tracker_row(db)
+            tracker, ev = central_safety.update_risk_tracker(
+                tracker, float(pnl), now_ms, central_safety.REAL_LIMITS,
+                count_streak=count_streak, streak_pnl=streak_pnl,
+            )
+            db.execute("""INSERT OR REPLACE INTO risk_tracker(id,total_realized_pnl,peak_realized_pnl,max_drawdown,
+              consecutive_losses,last_loss_ms,shadow_pause,shadow_wins,peak_drawdown_halted,updated_at)
+              VALUES(1,?,?,?,?,?,?,?,?,?)""", (
+                tracker["total_realized_pnl"], tracker["peak_realized_pnl"], tracker["max_drawdown"],
+                tracker["consecutive_losses"], tracker["last_loss_ms"],
+                1 if tracker["shadow_pause"] else 0, int(tracker["shadow_wins"]),
+                1 if tracker["peak_drawdown_halted"] else 0, datetime.now(TZ).isoformat()))
             db.commit()
+            self.last_risk_events = ev
         finally:
             db.close()
         return self.daily_pnl()
 
+    def record_shadow_pnl(self, pnl):
+        db = self.connect()
+        try:
+            tracker = self._load_tracker_row(db)
+            tracker, ev = central_safety.record_shadow_trade(tracker, float(pnl), central_safety.REAL_LIMITS)
+            db.execute("""UPDATE risk_tracker SET consecutive_losses=?, last_loss_ms=?,
+              shadow_pause=?, shadow_wins=?, updated_at=? WHERE id=1""", (
+                tracker["consecutive_losses"], tracker["last_loss_ms"],
+                1 if tracker["shadow_pause"] else 0, int(tracker["shadow_wins"]),
+                datetime.now(TZ).isoformat()))
+            db.commit()
+            self.last_risk_events = ev
+            return ev
+        finally:
+            db.close()
+
+    def reset_peak_drawdown_halt(self):
+        db = self.connect()
+        try:
+            tracker = self._load_tracker_row(db)
+            tot = tracker["total_realized_pnl"]
+            db.execute("""UPDATE risk_tracker SET peak_realized_pnl=?, consecutive_losses=0,
+              last_loss_ms=NULL, shadow_pause=0, shadow_wins=0, peak_drawdown_halted=0, updated_at=? WHERE id=1""",
+              (tot, datetime.now(TZ).isoformat()))
+            db.commit()
+            self.last_risk_events = {}
+        finally:
+            db.close()
 
     def risk_snapshot(self):
         day = datetime.now(TZ).strftime("%Y-%m-%d")
         db = self.connect()
         try:
             row = db.execute("SELECT COALESCE(SUM(CASE WHEN day=? THEN realized_pnl ELSE 0 END),0), COALESCE(SUM(realized_pnl),0) FROM daily_risk", (day,)).fetchone()
-            return {"daily_realized_pnl": float(row[0]), "total_realized_pnl": float(row[1])}
+            tracker = self._load_tracker_row(db)
+            return {
+                "daily_realized_pnl": float(row[0]),
+                "total_realized_pnl": float(row[1]),
+                "peak_realized_pnl": tracker["peak_realized_pnl"],
+                "current_drawdown": tracker["current_drawdown"],
+                "peak_drawdown": tracker["current_drawdown"],
+                "max_drawdown": tracker["max_drawdown"],
+                "consecutive_losses": tracker["consecutive_losses"],
+                "last_loss_ms": tracker["last_loss_ms"],
+                "shadow_pause": tracker["shadow_pause"],
+                "shadow_wins": tracker["shadow_wins"],
+                "peak_drawdown_halted": tracker["peak_drawdown_halted"],
+                "now_ms": int(time.time() * 1000),
+            }
         finally:
             db.close()
 
@@ -1138,14 +1245,29 @@ class RealTradingPanel:
         if not name:return
         if not self.approvals_ready:
             messagebox.showinfo("授权未确认", "请先点击“检查授权”，确认当前市场全部授权已完成。") ;return
+        snap = self.ledger.risk_snapshot()
+        if snap.get("peak_drawdown_halted"):
+            dd_now = float(snap.get("peak_drawdown") or 0.0)
+            dd_cap = float(self.config["max_peak_drawdown_usdt"])
+            reset_prompt = (
+                "账户此前已触发峰值回撤硬熔断（当前回撤 %.2f U / 上限 %.2f U）。\n\n"
+                "仅在你已完成人工排查（确认无程序故障、无规则异常）后才应重置。\n"
+                "是否重置峰值回撤熔断线并继续启动？" % (dd_now, dd_cap)
+            )
+            if not messagebox.askyesno("峰值回撤硬熔断确认", reset_prompt, parent=self.parent, trade=True):
+                return
+            self.ledger.reset_peak_drawdown_halt()
+            self.add_log("已由用户人工确认并重置峰值回撤熔断线", level="WARNING", category="risk_status")
         client=self.client
         account=client.predict_account
         prompt=("同意后将使用真实资金，账户核对通过后，策略会自动下单。\n\n"
                 "策略     %s\n账户     %s…%s\n\n"
                 "单笔上限 %.2f U    ·    单局累计 %.2f U\n"
-                "单日亏损停盘 %.2f U    ·    最大滑点 %.2f%%" %
+                "连亏影子熔断 %d 笔（2h清零，虚拟赢 %d 局恢复）    ·    峰值回撤停盘 %.2f U\n"
+                "最大滑点 %.2f%%" %
                 (name,account[:8],account[-6:],self.config['max_order_usdt'],self.config['max_round_usdt'],
-                 self.config['daily_loss_limit'],self.config['slippage_bps']/100))
+                 self.config['consecutive_loss_limit'],self.config['shadow_recovery_wins'],
+                 self.config['max_peak_drawdown_usdt'],self.config['slippage_bps']/100))
         if not messagebox.askyesno("确认真实下单",prompt,parent=self.parent,trade=True):return
         if (self.client is not client or self.strategy_var.get()!=name or not self.connected or not self.approvals_ready
                 or self._closing.is_set() or self.running or self._start_pending or self.execution_busy
@@ -1311,7 +1433,7 @@ class RealTradingPanel:
                 return dict(kind='skipped',action='buy',side=event.get('side'),round_id=rid,market_id=mid,
                             end=round_info.get('end'),reason='交易所当前不接受市价成交；跳过当前市场，继续看盘',
                             rejection_code=getattr(error,'api_error',None),market_restricted=True)
-            soft_keys = ("放弃追高", "信号限价", "信号已过期", "真实执行已停止", "真实盘口深度不足", "真实订单未成交", "距离关盘不足以覆盖", "行情或盘口不完整", "超过单局", "超过单笔", "可用余额不足", "停盘线", "没有可卖出的真实", "FOK", "CANCELLED", "EXPIRED", "INVALIDATED", "insufficient liquidity", "no liquidity", "not filled", "orderbook", "insufficient_shares_balance", "insufficient shares", "token balance")
+            soft_keys = ("放弃追高", "信号限价", "信号已过期", "真实执行已停止", "真实盘口深度不足", "真实订单未成交", "距离关盘不足以覆盖", "行情或盘口不完整", "超过单局", "超过单笔", "可用余额不足", "停盘线", "影子观察", "硬熔断", "没有可卖出的真实", "FOK", "CANCELLED", "EXPIRED", "INVALIDATED", "insufficient liquidity", "no liquidity", "not filled", "orderbook", "insufficient_shares_balance", "insufficient shares", "token balance")
             if (action in ("buy", "sell") and isinstance(error,PredictAPIError) and error.safe_to_skip
                     and any(k.lower() in msg.lower() for k in soft_keys)):
                 return {"kind": "skipped", "action": action, "side": event.get("side"), "round_id": rid, "market_id": mid, "end": round_info.get("end"), "reason": msg}
@@ -1329,6 +1451,26 @@ class RealTradingPanel:
                                               side=event.get("side", event.get("new_side")), amount=event.get("amount"),snapshot_id=event.get("snapshot_id"),source_ms=event.get("source_ms"),strategy_hash=event.get("strategy_hash"))
         self.worker("execution",lambda:self.execute_real_event(event,round_info))
 
+    def _handle_ledger_risk_events(self):
+        ev = getattr(self.ledger, "last_risk_events", None) or {}
+        if ev.get("shadow_pause_triggered"):
+            self.add_log(
+                "连续亏损%d笔，已进入影子观察（停止真实下单，虚拟赢%d局自动恢复）" % (
+                    self.config["consecutive_loss_limit"], self.config["shadow_recovery_wins"]
+                ),
+                level="WARNING", category="risk_status",
+            )
+        if ev.get("peak_drawdown_triggered"):
+            self.add_log(
+                "峰值回撤达到%.2fU硬熔断线，已自动停止新开仓，请人工核对Predict账户" % ev["current_drawdown"],
+                level="ERROR", category="risk_status",
+            )
+            if self.running:
+                if threading.get_ident() == self._main_thread:
+                    self.stop()
+                else:
+                    self.parent.after(0, self.stop)
+
     def apply_execution_result(self,result):
         kind=result["kind"]
         if kind in ("buy","sell","flip"):self._account_version+=1
@@ -1339,8 +1481,9 @@ class RealTradingPanel:
             self.add_log("真实买入成交：%s %.4f份，成本%.4fU"%("涨" if result["side"]=="up" else "跌",result["shares"],result["cost"]))
         elif kind=="sell":
             prior=self.actual_positions.get(result['side'],{})
+            acc_pnl=float(prior.get('accumulated_pnl',0.0))+float(result['pnl'])
             if result.get('remaining_shares',0)>1e-10:
-                prior.update(shares=result['remaining_shares'],cost=result['remaining_cost'])
+                prior.update(shares=result['remaining_shares'],cost=result['remaining_cost'],accumulated_pnl=acc_pnl)
                 self.actual_positions[result['side']]=prior
                 self.pending_retry_sell=dict(side=result['side'],round_id=result.get('round_id'),market_id=result.get('market_id'),end=result.get('end'),next_try_ms=int(time.time()*1000)+1500)
                 if self.session and (self.session.position is None or self.session.position.get('side')==result['side']):
@@ -1348,11 +1491,13 @@ class RealTradingPanel:
                     if restored:
                         restored.update(shares=prior['shares'],cost=prior['cost'])
                         self.session.position=restored
+                daily=self.ledger.add_pnl(result['pnl'],count_streak=False)
             else:
                 self.actual_positions.pop(result['side'],None);self.pending_retry_sell=None
-            daily=self.ledger.add_pnl(result['pnl'])
+                daily=self.ledger.add_pnl(result['pnl'],count_streak=True,streak_pnl=acc_pnl)
             self.remote_balance+=result["proceeds"]
             self.add_log("真实卖出成交：回收%.4fU，净盈亏%+.4fU，今日%+.4fU"%(result["proceeds"],result["pnl"],daily))
+            self._handle_ledger_risk_events()
         elif kind=="skipped":
             act = result.get("action")
             if act == "buy" and self.session and not self.actual_positions:
@@ -1367,14 +1512,19 @@ class RealTradingPanel:
                     self.add_log("跳过本次真实卖出（无持仓，继续运行）：%s" % result.get("reason", ""), level="WARNING", category="execution")
         elif kind=="flip":
             old=self.actual_positions.get(result['old_side'],{})
+            acc_old=float(old.get('accumulated_pnl',0.0))+float(result['pnl'])
             if result.get('remaining_shares',0)>1e-10:
-                old.update(shares=result['remaining_shares'],cost=result['remaining_cost'])
+                old.update(shares=result['remaining_shares'],cost=result['remaining_cost'],accumulated_pnl=acc_old)
                 self.actual_positions[result['old_side']]=old
                 self.pending_retry_sell=dict(side=result['old_side'],round_id=result.get('round_id'),market_id=result.get('market_id'),end=result.get('end'),next_try_ms=int(time.time()*1000)+1500)
-            else:self.actual_positions.pop(result['old_side'],None)
+                daily=self.ledger.add_pnl(result["pnl"],count_streak=False)
+            else:
+                self.actual_positions.pop(result['old_side'],None)
+                daily=self.ledger.add_pnl(result["pnl"],count_streak=True,streak_pnl=acc_old)
             self.actual_positions[result["new_side"]]={"shares":result["shares"],"cost":result["cost"],"round_id":result.get("round_id"),"end":result.get("end"),"target":result.get("target"),"market_id":result.get("buy",{}).get("market_id"),"fees_usdt":result.get("buy",{}).get("fees_usdt")}
             self.remote_balance=max(0.0,self.remote_balance-result["cost"]+result["sell"]["taker_amount"])
-            daily=self.ledger.add_pnl(result["pnl"]);self.add_log("真实换边完成：旧仓盈亏%+.4fU，今日%+.4fU"%(result["pnl"],daily))
+            self.add_log("真实换边完成：旧仓盈亏%+.4fU，今日%+.4fU"%(result["pnl"],daily))
+            self._handle_ledger_risk_events()
         if self.session:
             self.session.cash=self.remote_balance
             if kind in ('buy','flip') and self.session.position:
@@ -1505,10 +1655,22 @@ class RealTradingPanel:
             for event in events:
                 event_kind=event.get("kind") or event.get("event")
                 event_details={key:value for key,value in event.items() if key not in ("text","time","kind")}
-                self.add_log(event['text'] if event_kind=='risk_status' else "信号："+event["text"],
-                             category='risk_status' if event_kind=='risk_status' else 'strategy',
+                is_shadow_ev=event_kind in ("shadow_signal","shadow_buy","shadow_flip","shadow_sell","shadow_settlement","shadow_unresolved")
+                self.add_log(event['text'] if (event_kind=='risk_status' or is_shadow_ev) else "信号："+event["text"],
+                             category='risk_status' if (event_kind=='risk_status' or is_shadow_ev) else 'strategy',
                              level='WARNING' if event_kind=='risk_status' and event.get('blocked') else 'INFO',
                              event_kind=event_kind, event_data=event_details)
+                if event_kind in ("shadow_sell","shadow_settlement"):
+                    sh_pnl=float(event.get("pnl",0.0) or 0.0)
+                    sh_ev=self.ledger.record_shadow_pnl(sh_pnl)
+                    if sh_ev.get("shadow_recovered"):
+                        self.add_log("【影子恢复】虚拟单盈利 %+.4f USDT，已自动恢复真实下单！"%sh_pnl,level="INFO",category="risk_status")
+                    else:
+                        self.add_log("【影子观察】虚拟单净盈亏 %+.4f USDT，继续暂停真实下单等待虚拟盈利局"%sh_pnl,level="WARNING",category="risk_status")
+                    self.update_risk_text()
+                    continue
+                if is_shadow_ev:
+                    continue
                 if event_kind=="buy" and self.actual_positions:
                     self.add_log("存在未平真实持仓，暂跳过新买入", level="WARNING", category="execution")
                     if self.session: self.session.position=None; self.session.pending=None
@@ -1621,7 +1783,8 @@ class RealTradingPanel:
                          payout_factors=list(payouts),own_index=own_index,net_shares=float(pos['shares']),
                          returned_usdt=proceeds,cost_usdt=float(pos['cost']),source='RESOLVED_OUTCOME_STATUSES')
         pnl=proceeds-float(pos['cost'])
-        daily=self.ledger.add_pnl(pnl)
+        acc_pnl=float(pos.get('accumulated_pnl',0.0))+pnl
+        daily=self.ledger.add_pnl(pnl,count_streak=True,streak_pnl=acc_pnl)
         self.actual_positions.pop(side,None)
         if self.session and self.session.position and self.session.position.get('round_id')==pos.get('round_id'):
             self.session.position=None;self.session.pending=None
@@ -1629,6 +1792,7 @@ class RealTradingPanel:
         self._account_version+=1
         self.update_risk_text()
         self.add_log('交易所已确认结算：%s，兑付应收%.4fU，净盈亏%+.4fU，今日%+.4fU；可用余额另按账户核对'%('涨' if side=='up' else '跌',proceeds,pnl,daily),category='execution')
+        self._handle_ledger_risk_events()
         version=self._account_version
         self._last_balance_refresh_at = time.monotonic()
         self._balance_refresh_busy = True
@@ -1700,6 +1864,27 @@ class RealTradingPanel:
 def selftest():
     """Offline safety checks; never reads production credentials."""
     assert PredictRealClient._side_book({"marketId":1,"updateTimestampMs":1,"asks":[[0.6,2]],"bids":[[0.4,3]]},False,2).asks[0][0]==0.6
-    assert DEFAULTS["max_order_usdt"] <= DEFAULTS["max_round_usdt"] < DEFAULTS["daily_loss_limit"]
+    assert DEFAULTS["max_order_usdt"] <= DEFAULTS["max_round_usdt"]
+    assert "daily_loss_limit" not in DEFAULTS
+    assert "loss_cooldown_minutes" not in DEFAULTS
+    assert DEFAULTS["consecutive_loss_limit"] == 4
+    assert DEFAULTS["loss_streak_reset_minutes"] == 120
+    assert DEFAULTS["shadow_recovery_wins"] == 1
+    assert DEFAULTS["max_peak_drawdown_usdt"] == 30.0
+    base = dict(amount=2.0, available_cash=100.0, round_gross_spent=0.0,
+                daily_realized_pnl=-10.0, total_realized_pnl=-10.0, market_ready=True)
+    assert central_safety.check_real_order(dict(base, shadow_pause=False, is_shadow=False, peak_drawdown=10.0, peak_drawdown_halted=False)) is None
+    assert central_safety.check_real_order(dict(base, shadow_pause=True, is_shadow=False, peak_drawdown=10.0, peak_drawdown_halted=False)) == "shadow_pause"
+    assert central_safety.check_real_order(dict(base, shadow_pause=True, is_shadow=True, peak_drawdown=10.0, peak_drawdown_halted=False)) is None
+    assert central_safety.check_real_order(dict(base, shadow_pause=False, is_shadow=False, peak_drawdown=30.0, peak_drawdown_halted=False)) == "peak_drawdown_limit"
+    assert central_safety.check_real_order(dict(base, shadow_pause=False, is_shadow=False, peak_drawdown=0.0, peak_drawdown_halted=True)) == "peak_drawdown_limit"
+    assert "影子" in central_safety.real_refusal_message("shadow_pause")
+    assert "熔断" in central_safety.real_refusal_message("peak_drawdown_limit")
+    trk = central_safety.new_risk_tracker(0.0)
+    trk["shadow_pause"] = True
+    _, ev_l = central_safety.record_shadow_trade(trk, -1.5, central_safety.REAL_LIMITS)
+    assert not ev_l["shadow_recovered"] and trk["shadow_pause"] is True
+    _, ev_w = central_safety.record_shadow_trade(trk, +1.2, central_safety.REAL_LIMITS)
+    assert ev_w["shadow_recovered"] and trk["shadow_pause"] is False
     return True
 

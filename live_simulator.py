@@ -17,7 +17,7 @@ import urllib.parse
 import urllib.request
 from collections import deque
 from realtime_core import SharedFeed
-from safety import entry_budget_status, REAL_EXECUTION
+from safety import entry_budget_status, REAL_EXECUTION, new_risk_tracker, update_risk_tracker, record_shadow_trade
 from execution_model import usable_reference, round_quality_reason
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
@@ -609,6 +609,7 @@ class PaperSession:
         self.unresolved_by_day = {}
         self.daily_realized = float(daily_realized)
         self.daily_key = daily_key or datetime.now(TZ).strftime("%Y-%m-%d")
+        self.risk_tracker = new_risk_tracker(0.0, 0.0)
         self.wins = self.losses = 0
         self.trade_count = 0
         self.events = deque(maxlen=1000)
@@ -828,15 +829,20 @@ class PaperSession:
         bump = market_speed_bump_ms((round_info or {}).get("market_details"), snapshot.get("now_ms"))
         return max(int(self.settings["latency_ms"]), int(observed), int(bump))
 
-    def order_allowed(self, amount, action="entry_buy", round_gross_spent=0.0):
-        account = self.account_snapshot()
-        if amount > account["available_cash"] + 1e-9:
+    def order_allowed(self, amount, action="entry_buy", round_gross_spent=0.0, now_ms=None, is_shadow=False):
+        account = self.account_snapshot(now_ms=now_ms)
+        if not is_shadow and amount > account["available_cash"] + 1e-9:
             return "资金不足"
         if self.safety:
             return self.safety.check_order({"amount": amount, "available_cash": account["available_cash"],
                     "round_gross_spent": round_gross_spent, "action": action,
                     "daily_realized_pnl": account["daily_realized_pnl"],
-                    "total_realized_pnl": account["total_realized_pnl"]})
+                    "total_realized_pnl": account["total_realized_pnl"],
+                    "peak_drawdown": account["peak_drawdown"],
+                    "peak_drawdown_halted": account["peak_drawdown_halted"],
+                    "shadow_pause": account["shadow_pause"],
+                    "is_shadow": bool(is_shadow),
+                    "now_ms": now_ms if now_ms is not None else int(time.time() * 1000)})
         return None
 
     def signal(self, snapshot):
@@ -857,7 +863,7 @@ class PaperSession:
         fee_rate = round_info.get("fee_bps")
         prepare_strategy_state(self.strategy_state, price_view.segment_id)
         limits = getattr(self.safety, "LIMITS", None) if self.safety else None
-        acct = self.account_snapshot()
+        acct = self.account_snapshot(now_ms=now_ms)
         context = dict(info, api_version=API_VERSION, capabilities=CAPABILITIES, params=profile, elapsed=now_ms / 1000 - round_info["start"], remaining=round_info["end"] - now_ms / 1000,
                        trend=reference - trend_start if trend_start is not None else None,
                        prior_trend=at_open - before_open if at_open is not None and before_open is not None else None,
@@ -1056,7 +1062,7 @@ class PaperSession:
         output = []
         if self._entry_status_second != strategy_second:
             self._entry_status_second = strategy_second
-            self.entry_status = entry_budget_status(self.profile, self.account_snapshot())
+            self.entry_status = entry_budget_status(self.profile, self.account_snapshot(now_ms=now_ms))
             marker = (self.entry_status['blocked'], self.entry_status['reason'])
             if marker != self._entry_status_key:
                 previous = self._entry_status_key
@@ -1107,6 +1113,8 @@ class PaperSession:
         if self.pending or round_info["id"] in self.traded_rounds:
             return output
         if not strategy_tick:
+            return output
+        if self.entry_status and self.entry_status.get("reason") == "peak_drawdown_limit":
             return output
         elapsed = now_ms / 1000 - round_info["start"]
         if not self.profile["entry_start"] <= elapsed <= self.profile["entry_end"]:
@@ -1164,7 +1172,8 @@ class PaperSession:
             output.append(self.event("error", "策略返回了无效投入金额"))
             self.traded_rounds.add(round_info["id"])
             return output
-        refusal = self.order_allowed(amount)
+        is_shadow = bool(self.account_snapshot(now_ms=now_ms).get("shadow_pause"))
+        refusal = self.order_allowed(amount, now_ms=now_ms, is_shadow=is_shadow)
         if refusal:
             output.append(self.event("blocked", "安全规则拒绝入场：" + refusal))
             self.traded_rounds.add(round_info["id"])
@@ -1177,12 +1186,16 @@ class PaperSession:
                 round_id=round_info["id"],
             )
         limit_price = buy_limit_price(ask, self._slippage_bps())
-        self.pending = {"kind": "buy", "due_ms": now_ms + latency, "round_id": round_info["id"], "side": side, "amount": amount, "entry_elapsed": elapsed, "info": info, "plan": plan, "limit_price":limit_price, "decision_ask": ask}
+        self.pending = {"kind": "buy", "due_ms": now_ms + latency, "round_id": round_info["id"], "side": side, "amount": amount, "entry_elapsed": elapsed, "info": info, "plan": plan, "limit_price":limit_price, "decision_ask": ask, "shadow": is_shadow}
         safety_reentry = bool((getattr(self.safety, "LIMITS", None) or {}).get("allow_reentry", False))
         if not (safety_reentry and self.profile.get("allow_reentry")):
             self.traded_rounds.add(round_info["id"])
-        output.append(self.event("signal", "信号：%s，计划投入 %.2f USDT" % ("涨" if side == "up" else "跌", amount),
-                                 decision_audit=info.get('decision_audit'),limit_price=limit_price,latency_ms=latency))
+        if is_shadow:
+            output.append(self.event("shadow_signal", "【影子观察】虚拟信号：%s %.2f USDT（不下单）" % ("涨" if side == "up" else "跌", amount),
+                                     shadow=True, limit_price=limit_price, latency_ms=latency))
+        else:
+            output.append(self.event("signal", "信号：%s，计划投入 %.2f USDT" % ("涨" if side == "up" else "跌", amount),
+                                     decision_audit=info.get('decision_audit'),limit_price=limit_price,latency_ms=latency))
         return output
 
     def execute_pending(self, snapshot):
@@ -1203,12 +1216,14 @@ class PaperSession:
                 return []
             return [self.event("cancel", "市场状态不可交易，订单被拒绝")]
         if pending["kind"] == "buy":
+            is_shadow = bool(pending.get("shadow"))
             buy_levels = levels(snapshot["book"], round_info, pending["side"], True)
             sell_levels = levels(snapshot["book"], round_info, pending["side"], False)
-            if self.account_provider is None:
-                budget = entry_budget_status(self.profile, self.account_snapshot())
-                if pending['amount'] > budget['available']+1e-9:
-                    return [self.event('cancel','订单到达时额度不足，取消模拟买入', **{k:v for k,v in budget.items() if k!='text'})]
+            if self.account_provider is None or is_shadow:
+                if not is_shadow and self.account_provider is None:
+                    budget = entry_budget_status(self.profile, self.account_snapshot(now_ms=snapshot["now_ms"]))
+                    if pending['amount'] > budget['available']+1e-9:
+                        return [self.event('cancel','订单到达时额度不足，取消模拟买入', **{k:v for k,v in budget.items() if k!='text'})]
                 buy_levels = filter_buy_levels(buy_levels, pending.get('limit_price'))
                 min_ask_floor = self.profile.get("min_entry_ask")
                 if buy_levels and min_ask_floor is not None and float(buy_levels[0][0]) < float(min_ask_floor) - 0.05 - 1e-9:
@@ -1217,17 +1232,20 @@ class PaperSession:
             quantity = buy(buy_levels, pending["amount"], fee, details)
             if quantity is None:
                 return [self.event("cancel", "订单限价范围内深度不足，FOK取消，本单不成交")]
-            self.record_fees(details["fees_usdt"], snapshot["now_ms"])
-            self.cash -= pending["amount"]
             plan = pending.get("plan") or {}
             info = pending["info"]
-            self.position = {"fees_usdt": details["fees_usdt"], "round_id": round_info["id"], "side": pending["side"], "shares": quantity, "cost": pending["amount"], "proceeds": 0.0, "flipped": False, "entry_ms": snapshot["now_ms"], "entry_elapsed": pending.get("entry_elapsed"), "peak_pnl": None, "target": round_info.get("target"), "end_ms": int(round_info["end"]*1000), "info": info, "hold_to_settlement": bool(plan.get("hold_to_settlement")), "metadata": plan.get("metadata") or {},
+            self.position = {"shadow": is_shadow, "fees_usdt": details["fees_usdt"], "round_id": round_info["id"], "side": pending["side"], "shares": quantity, "cost": pending["amount"], "proceeds": 0.0, "flipped": False, "entry_ms": snapshot["now_ms"], "entry_elapsed": pending.get("entry_elapsed"), "peak_pnl": None, "target": round_info.get("target"), "end_ms": int(round_info["end"]*1000), "info": info, "hold_to_settlement": bool(plan.get("hold_to_settlement")), "metadata": plan.get("metadata") or {},
                 "entry_reference": info.get("reference"), "entry_distance": info.get("distance"),
                 "entry_impulse": info.get("impulse"), "entry_speed": info.get("speed"),
                 "entry_ask": buy_levels[0][0] if buy_levels else None,
                 "entry_bid": sell_levels[0][0] if sell_levels else None,
                 "entry_book_recv_ms": snapshot.get("book_recv_ms"),
                 "entry_reference_event_ms": (snapshot.get("reference") or {}).get("event_ms")}
+            if is_shadow:
+                return [self.event("shadow_buy", "【影子观察】虚拟买%s %.2f USDT（不扣资金）" % ("涨" if pending["side"] == "up" else "跌", pending["amount"]),
+                                   shadow=True, amount=pending["amount"], side=pending["side"], round_id=round_info["id"])]
+            self.record_fees(details["fees_usdt"], snapshot["now_ms"])
+            self.cash -= pending["amount"]
             self.trade_count += 1
             return [self.event("buy", "模拟买%s %.2f USDT" % ("涨" if pending["side"] == "up" else "跌", pending["amount"]),
                                amount=pending["amount"], side=pending["side"], round_id=round_info["id"],
@@ -1236,11 +1254,12 @@ class PaperSession:
         if not position:
             return []
         if pending["kind"] == "flip":
+            is_shadow = bool(position.get("shadow"))
             other, amount = pending["side"], pending["amount"]
             buy_details, sell_details = {}, {}
             flip_asks = levels(snapshot["book"], round_info, other, True)
             flip_bids = levels(snapshot["book"], round_info, position["side"], False)
-            if self.account_provider is None:
+            if self.account_provider is None or is_shadow:
                 flip_asks = filter_buy_levels(flip_asks, pending.get("buy_limit_price"))
                 flip_bids = filter_sell_levels(flip_bids, pending.get("sell_limit_price"))
             new_shares = buy(flip_asks, amount, fee, buy_details)
@@ -1248,10 +1267,8 @@ class PaperSession:
             if new_shares is None or old_return is None:
                 return [self.event("cancel", "换边到达时盘口深度不足，保留原仓")]
             paid = buy_details["fees_usdt"] + sell_details["fees_usdt"]
-            self.record_fees(paid, snapshot["now_ms"])
-            position["fees_usdt"] = position.get("fees_usdt", 0.0) + paid
             old_side = position["side"]
-            self.cash += old_return - amount
+            position["fees_usdt"] = position.get("fees_usdt", 0.0) + paid
             position["cost"] += amount
             position["proceeds"] = position.get("proceeds", 0.0) + old_return
             position["side"] = other
@@ -1260,29 +1277,39 @@ class PaperSession:
             position["peak_pnl"] = None
             position["entry_ms"] = snapshot["now_ms"]
             position["metadata"] = dict(position.get("metadata") or {}, flipped_from=old_side)
+            if is_shadow:
+                return [self.event("shadow_flip", "【影子观察】虚拟换边：%s -> %s %.2f USDT" % (old_side, other, amount), shadow=True, round_id=round_info["id"])]
+            self.record_fees(paid, snapshot["now_ms"])
+            self.cash += old_return - amount
             return [self.event("flip", "模拟换边：先买%s %.2f USDT，再卖出原%s仓" %
                                ("涨" if other == "up" else "跌", amount, "涨" if old_side == "up" else "跌"),
                                old_side=old_side, new_side=other, amount=amount, old_return=old_return,
                                round_id=round_info["id"], buy_limit_price=pending.get("buy_limit_price"))]
+        is_shadow = bool(position.get("shadow"))
         details = {}
         raw_sell = levels(snapshot["book"], round_info, position["side"], False)
-        sell_lvls = filter_sell_levels(raw_sell, pending.get("limit_price")) if self.account_provider is None else raw_sell
+        sell_lvls = filter_sell_levels(raw_sell, pending.get("limit_price")) if (self.account_provider is None or is_shadow) else raw_sell
         returned = sell(sell_lvls, position["shares"], fee, details)
         if returned is None:
-            retry_ms = 1500 if self.account_provider is None else 250
-            new_limit = sell_limit_price(raw_sell[0][0], self._slippage_bps()) if (self.account_provider is None and raw_sell) else pending.get("limit_price")
+            retry_ms = 1500 if (self.account_provider is None or is_shadow) else 250
+            new_limit = sell_limit_price(raw_sell[0][0], self._slippage_bps()) if ((self.account_provider is None or is_shadow) and raw_sell) else pending.get("limit_price")
             self.pending = dict(pending, due_ms=snapshot["now_ms"] + retry_ms, limit_price=new_limit)
             return []
-        self.record_fees(details["fees_usdt"], snapshot["now_ms"])
-        position["fees_usdt"] = position.get("fees_usdt", 0.0) + details["fees_usdt"]
         gross_return = position.get("proceeds", 0.0) + returned
         pnl = gross_return - position["cost"]
+        reason = pending.get("reason", "exit")
+        if is_shadow:
+            self.position = None
+            ev_list = [self.event("shadow_sell", "【影子观察】虚拟卖出，虚拟盈亏 %+.4f USDT（%s）" % (pnl, reason), shadow=True, pnl=pnl, reason=reason, round_id=position["round_id"])]
+            ev_list.extend(self._record_shadow_pnl(pnl))
+            return ev_list
+        self.record_fees(details["fees_usdt"], snapshot["now_ms"])
+        position["fees_usdt"] = position.get("fees_usdt", 0.0) + details["fees_usdt"]
         self.cash += returned
         self.realized += pnl
         self.daily_realized += pnl
         self.wins += pnl > 0
         self.losses += pnl < 0
-        reason = pending.get("reason", "exit")
         trade = {"fees_usdt": position.get("fees_usdt"), "round_id": position["round_id"], "side": position["side"], "cost": position["cost"], "returned": gross_return,
                  "pnl": pnl, "reason": reason, "flipped": bool(position.get("flipped")), "entry_ms": position["entry_ms"], "exit_ms": snapshot["now_ms"],
                  "entry_reference": position.get("entry_reference"), "entry_distance": position.get("entry_distance"),
@@ -1295,7 +1322,9 @@ class PaperSession:
         self.equity_peak = max(self.equity_peak, equity)
         self.max_drawdown = max(self.max_drawdown, self.equity_peak - equity)
         self.position = None
-        return [self.event("sell", "模拟卖出，净盈亏 %+.4f USDT（%s）" % (pnl, reason), **trade)]
+        ev_list = [self.event("sell", "模拟卖出，净盈亏 %+.4f USDT（%s）" % (pnl, reason), **trade)]
+        ev_list.extend(self._record_risk_pnl(pnl, snapshot["now_ms"]))
+        return ev_list
 
     def manage_position(self, snapshot):
         round_info, now_ms = snapshot["round"], snapshot["now_ms"]
@@ -1307,7 +1336,8 @@ class PaperSession:
         if returned is None:
             return []
         pnl = self.position.get("proceeds", 0.0) + returned - self.position["cost"]
-        self.last_mark = pnl
+        if not self.position.get("shadow"):
+            self.last_mark = pnl
         peak = self.position.get("peak_pnl")
         peak = pnl if peak is None else max(peak, pnl)
         self.position["peak_pnl"] = peak
@@ -1321,7 +1351,7 @@ class PaperSession:
             price_view, spot_view, book_view, round_view = self._get_frame_views(snapshot, now_ms, round_info)
             prepare_strategy_state(self.strategy_state, price_view.segment_id)
             limits = getattr(self.safety, "LIMITS", None) if self.safety else None
-            acct = self.account_snapshot()
+            acct = self.account_snapshot(now_ms=now_ms)
             position_view = {"side": self.position["side"], "cost": self.position["cost"], "shares": self.position["shares"],
                 "entry_elapsed": self.position.get("entry_elapsed"), "net_profit": pnl, "peak_net_profit": peak,
                 "drawdown_from_peak": peak-pnl, "age_seconds": (now_ms-self.position["entry_ms"])/1000,
@@ -1360,7 +1390,7 @@ class PaperSession:
                     latency = self._order_latency_ms(snapshot, round_info)
                     if self.account_provider is None and now_ms + latency + PRE_CLOSE_BUY_GUARD_MS >= int(round_info["end"] * 1000):
                         return []
-                    refusal = self.order_allowed(amount, "flip_buy", self.position["cost"])
+                    refusal = self.order_allowed(amount, "flip_buy", self.position["cost"], now_ms=now_ms, is_shadow=bool(self.position.get("shadow")))
                     if refusal:
                         return [self.event("blocked", "安全规则拒绝换边：" + refusal)]
                     buy_lim = sell_lim = None
@@ -1390,6 +1420,9 @@ class PaperSession:
         if final is None or target is None:
             if now_ms - position["end_ms"] <= 10000:
                 return []
+            if position.get("shadow"):
+                self.position = None
+                return [self.event("shadow_unresolved", "【影子观察】到期参考价不可用，忽略本局虚拟仓位", shadow=True)]
             self.unresolved_count += 1
             self.position = None
             return [self.event("unresolved", "到期参考价不可用，纸面仓位列为不确定")]
@@ -1399,6 +1432,11 @@ class PaperSession:
         returned=position['shares']*payouts[0 if position['side']=='up' else 1]
         gross_return = position.get("proceeds", 0.0) + returned
         pnl = gross_return - position["cost"]
+        if position.get("shadow"):
+            self.position = None
+            ev_list = [self.event("shadow_settlement", "【影子观察】虚拟到期结算，虚拟盈亏 %+.4f USDT" % pnl, shadow=True, pnl=pnl, round_id=position["round_id"])]
+            ev_list.extend(self._record_shadow_pnl(pnl))
+            return ev_list
         self.cash += returned;self.realized += pnl;self.daily_realized += pnl
         self.wins += pnl > 0;self.losses += pnl < 0;self.last_mark = pnl
         trade = {"fees_usdt": position.get("fees_usdt"), "round_id": position["round_id"], "side": position["side"], "cost": position["cost"], "returned": gross_return,
@@ -1411,7 +1449,9 @@ class PaperSession:
         self.closed_trades.append(trade)
         equity = self.initial_cash + self.realized;self.equity_peak = max(self.equity_peak, equity);self.max_drawdown = max(self.max_drawdown, self.equity_peak - equity)
         self.position = None
-        return [self.event("settlement", "到期结算，净盈亏 %+.4f USDT" % pnl, **trade)]
+        ev_list = [self.event("settlement", "到期结算，净盈亏 %+.4f USDT" % pnl, **trade)]
+        ev_list.extend(self._record_risk_pnl(pnl, position["end_ms"]))
+        return ev_list
 
     def force_close(self, snapshot):
         if getattr(self,'comparison_frozen',False):return
@@ -1433,6 +1473,43 @@ class PaperSession:
         self._book_version += 1
         self._warmup_cache = None
 
+    def _record_risk_pnl(self, pnl, exit_ms):
+        if self.account_provider is not None:
+            return []
+        limits = getattr(self.safety, "LIMITS", None) or {}
+        _, ev = update_risk_tracker(self.risk_tracker, pnl, exit_ms, limits)
+        out = []
+        if ev.get("shadow_pause_triggered"):
+            out.append(self.event(
+                "risk_status",
+                "连续亏损触发影子观察，虚拟赢 %d 局后自动恢复交易" % int(limits.get("shadow_recovery_wins") or 1),
+                blocked=True, reason="shadow_pause",
+            ))
+        if ev.get("peak_drawdown_triggered"):
+            out.append(self.event(
+                "risk_status",
+                "峰值回撤达到 %.2fU 硬熔断线，已暂停开仓（需人工排查重启）" % ev["current_drawdown"],
+                blocked=True, reason="peak_drawdown_limit",
+            ))
+        return out
+
+    def _record_shadow_pnl(self, pnl):
+        if self.account_provider is not None:
+            return []
+        limits = getattr(self.safety, "LIMITS", None) or {}
+        _, ev = record_shadow_trade(self.risk_tracker, pnl, limits)
+        if ev.get("shadow_recovered"):
+            return [self.event(
+                "risk_status",
+                "【影子恢复】虚拟单盈利 %+.4f USDT，已自动恢复正常交易" % float(pnl),
+                blocked=False, reason="",
+            )]
+        return [self.event(
+            "risk_status",
+            "【影子观察】虚拟单净盈亏 %+.4f USDT，继续观望等待虚拟盈利局" % float(pnl),
+            blocked=True, reason="shadow_pause",
+        )]
+
     def record_fees(self, amount, now_ms):
         # Informational ledger only: fills have already deducted the fee.
         self.fees_usdt += amount
@@ -1445,29 +1522,30 @@ class PaperSession:
             day = datetime.fromtimestamp(trade["exit_ms"] / 1000, TZ).strftime("%Y-%m-%d")
             groups.setdefault(day, []).append(trade)
         days = sorted(set(groups) | set(self.fees_by_day) | set(self.unresolved_by_day) | {self.daily_key}, reverse=True)
-        limit = (getattr(self.safety, "LIMITS", {}) if self.safety else {}).get("max_daily_loss_usdt")
+        halt_ms = self.risk_tracker.get("halt_ms")
+        halt_dd = self.risk_tracker.get("halt_drawdown")
+        halt_day = datetime.fromtimestamp(halt_ms / 1000, TZ).strftime("%Y-%m-%d") if halt_ms else None
+        halted = bool(self.risk_tracker.get("peak_drawdown_halted"))
         rows = []
         for day in days:
             trades = groups.get(day, [])
             pnl = sum(t["pnl"] for t in trades)
             # Current-day account includes the risk ledger inherited at start.
             risk_pnl = self.daily_realized if day == self.daily_key else pnl
-            locked = finite(limit) and risk_pnl <= -float(limit) + 1e-9
-            running = risk_pnl - pnl
             trigger_time, trigger_loss = '', None
-            for trade in sorted(trades, key=lambda item: item['exit_ms']):
-                running += trade['pnl']
-                if finite(limit) and running <= -float(limit) + 1e-9:
-                    trigger_time = local(trade['exit_ms'] / 1000)
-                    trigger_loss = -running
-                    break
+            row_status = "正常"
+            if halted and halt_day and day >= halt_day:
+                row_status = "回撤熔断"
+                if day == halt_day:
+                    trigger_time = local(halt_ms / 1000)
+                    trigger_loss = halt_dd
             rows.append(dict(day=day, known_net_profit=pnl, fees_usdt=self.fees_by_day.get(day, 0.0),
                              closed_rounds=len(trades), winning_rounds=sum(t["pnl"] > 0 for t in trades),
                              losing_rounds=sum(t["pnl"] < 0 for t in trades), trades=trades,
-                             risk_status="单日爆仓" if locked else "正常", risk_pnl=risk_pnl,
+                             risk_status=row_status, risk_pnl=risk_pnl,
                              liquidation_time=trigger_time, liquidation_loss=trigger_loss,
                              uncertain_rounds=self.unresolved_by_day.get(day, 0),
-                             note="本次会话收益；今日风控累计含继承账本 %+.4f U" % risk_pnl if day == self.daily_key else "本次会话记录"))
+                             note="本次会话收益；今日累计 %+.4f U" % risk_pnl if day == self.daily_key else "本次会话记录"))
         if getattr(self,'alignment_note',None):
             for row in rows:row['note']+='；'+self.alignment_note
         return rows
@@ -1509,12 +1587,13 @@ class PaperSession:
         }
 
 
-    def account_snapshot(self):
+    def account_snapshot(self, now_ms=None):
         limits = getattr(self.safety, "LIMITS", None) if self.safety else None
+        now = now_ms if now_ms is not None else int(time.time() * 1000)
         if self.account_provider is not None:
             actual = self.account_provider()
-            return build_account_context(actual["available_cash"], actual["daily_realized_pnl"], actual["total_realized_pnl"], limits)
-        return build_account_context(self.cash, self.daily_realized, self.realized, limits)
+            return build_account_context(actual["available_cash"], actual["daily_realized_pnl"], actual["total_realized_pnl"], limits, risk_state=actual, now_ms=now)
+        return build_account_context(self.cash, self.daily_realized, self.realized, limits, risk_state=self.risk_tracker, now_ms=now)
 
 
 class LiveSimulationPanel:
@@ -1624,11 +1703,17 @@ class LiveSimulationPanel:
             self.add_log("警告：无法保存当日风险账本")
 
     def reset_daily_risk(self):
-        """Reset only the persisted daily paper-risk allowance."""
+        """Reset persisted paper risk status (drawdown halt, cooldown, streak)."""
         today = datetime.now(TZ).strftime("%Y-%m-%d")
         if self.session:
             self.session.daily_key = today
             self.session.daily_realized = 0.0
+            t = getattr(self.session, "risk_tracker", None)
+            if isinstance(t, dict):
+                tot = float(t.get("total_realized_pnl", 0.0))
+                t.update(peak_realized_pnl=tot, current_drawdown=0.0, consecutive_losses=0,
+                         last_loss_ms=None, shadow_pause=False, shadow_wins=0,
+                         peak_drawdown_halted=False, halt_ms=None, halt_drawdown=None)
             self.saved_daily = None
             self.save_daily_risk()
         else:
@@ -1640,7 +1725,7 @@ class LiveSimulationPanel:
             except OSError:
                 self.add_log("警告：无法重置当日风险账本")
                 return
-        self.add_log("已重置今日模拟风控额度；余额和本次盈亏保持不变")
+        self.add_log("已重置模拟风控状态；余额和本次盈亏保持不变")
 
     def start(self):
         from quant_ui import dialogs as messagebox

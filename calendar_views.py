@@ -165,7 +165,7 @@ class ProfitCalendar(ttk.Frame):
                     c.create_text(x+cw-4 if compact else x+cw/2, y+rh*(.5 if compact else .69),
                                   text=amount, anchor='e' if compact else 'center',
                                   font=('Consolas', -size, 'bold'), fill=fg)
-                if info and (info.get('liquidation_time') or info.get('risk_status')=='单日爆仓'):
+                if info and (info.get('liquidation_time') or info.get('risk_status')=='回撤熔断'):
                     c.create_polygon(x+cw-11,y+2,x+cw-2,y+2,x+cw-2,y+11,fill='#d97706',outline='')
 
 
