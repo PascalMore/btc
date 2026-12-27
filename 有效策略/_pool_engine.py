@@ -38,6 +38,9 @@ def _load_member_module(pool_tag, spec):
     if not callable(getattr(mod, "decide", None)):
         raise ValueError(f"成员 {spec['file']} 缺少 decide(context)")
     params = copy.deepcopy(getattr(mod, "STRATEGY"))
+    spec_min = float(spec.get("min_stake", params.get("min_stake", 1.2)))
+    if "min_stake" in params and _finite(params["min_stake"]):
+        params["min_stake"] = min(float(params["min_stake"]), spec_min)
     exit_fn = getattr(mod, "should_exit", None)
     return {
         "id": mid,
@@ -45,7 +48,7 @@ def _load_member_module(pool_tag, spec):
         "file": spec["file"],
         "tier": int(spec.get("tier", 1)),
         "weight": float(spec.get("weight", 1.0)),
-        "min_stake": float(spec.get("min_stake", params.get("min_stake", 1.2))),
+        "min_stake": spec_min,
         "max_stake": float(spec.get("max_stake", params.get("max_stake", 3.0))),
         "max_stake_res": float(spec.get("max_stake_res", params.get("max_stake", 3.5))),
         "bjt_hours": spec.get("bjt_hours"),
@@ -57,6 +60,8 @@ def _load_member_module(pool_tag, spec):
         "params": params,
         "decide": mod.decide,
         "should_exit": exit_fn if callable(exit_fn) else None,
+        "pre_params": spec.get("pre_params") if callable(spec.get("pre_params")) else None,
+        "post_decide": spec.get("post_decide") if callable(spec.get("post_decide")) else None,
     }
 
 
@@ -80,7 +85,9 @@ def _build_sub_ctx(context, member, round_ns, session_ns, cont_ns):
     return sub_ctx
 
 
-def _rollback_member_sent(member, session_ns):
+def _rollback_member_sent(member, session_ns, round_ns=None):
+    if isinstance(round_ns, dict):
+        round_ns.pop("f2_done", None)
     session_ns.pop("_mlwf_sent", None)
     sub_sess = session_ns.get(member["name"])
     if isinstance(sub_sess, dict):
@@ -88,10 +95,15 @@ def _rollback_member_sent(member, session_ns):
         sub_sess.pop("last_box_round", None)
 
 
-def _clamp_amount(context, winner, side, raw_amount, consensus_count, consensus_boost):
+def _clamp_amount(context, winner, side, raw_amount, consensus_count, consensus_boost, no_res_above_ask=None):
     p_outer = context["params"]
-    mult = float(winner["weight"]) * (float(consensus_boost) if consensus_count >= 2 else 1.0)
-    cap_hi = float(winner["max_stake_res"] if consensus_count >= 2 else winner["max_stake"])
+    ask = context.get(side + "_ask")
+    ask_f = float(ask) if _finite(ask) else None
+    use_res = (consensus_count >= 2) and (
+        no_res_above_ask is None or ask_f is None or ask_f <= float(no_res_above_ask) + 1e-9
+    )
+    mult = float(winner["weight"]) * (float(consensus_boost) if use_res else 1.0)
+    cap_hi = float(winner["max_stake_res"] if use_res else winner["max_stake"])
     min_lo = float(winner["min_stake"])
 
     amt = float(raw_amount) * mult
@@ -115,13 +127,12 @@ def _clamp_amount(context, winner, side, raw_amount, consensus_count, consensus_
     if _finite(daily_rem):
         caps.append(max(0.0, float(daily_rem) - daily_buf))
 
-    ask = context.get(side + "_ask")
     depth = context.get(side + "_ask_size")
     dmul = max(1.0, float(winner["depth_multiplier"]))
-    if _finite(ask) and float(ask) > 0.0 and _finite(depth) and float(depth) > 0.0:
-        caps.append(float(depth) * float(ask) / dmul)
+    if ask_f is not None and ask_f > 0.0 and _finite(depth) and float(depth) > 0.0:
+        caps.append(float(depth) * ask_f / dmul)
 
-    final_amt = round(min(caps), 2)
+    final_amt = math.floor((min(caps) + 1e-9) * 100.0) / 100.0
     if final_amt < min_lo - 1e-9:
         return None
     return final_amt
@@ -135,6 +146,7 @@ def build_pool_strategy(pool_cfg):
     sat_min_daily_pnl = float(pool_cfg.get("sat_min_daily_pnl", -1.5))
     sat_min_rem_risk = float(pool_cfg.get("sat_min_remaining_risk", 3.0))
     consensus_boost = float(pool_cfg.get("consensus_boost", 1.15))
+    no_res_above_ask = pool_cfg.get("no_res_above_ask")
 
     raw_members = [m for m in pool_cfg["members"] if m.get("enabled", True)]
     members = [_load_member_module(pool_tag, m) for m in raw_members]
@@ -145,8 +157,16 @@ def build_pool_strategy(pool_cfg):
     max_entry = int(max(m["entry_end"] for m in members))
     min_stake_all = round(min(m["min_stake"] for m in members), 2)
     max_stake_all = round(max(m["max_stake_res"] for m in members), 2)
-    min_ask_all = round(min(float(m["params"].get("min_entry_ask", 0.48)) for m in members), 4)
-    max_ask_all = round(max(float(m["params"].get("max_entry_ask", 0.80)) for m in members), 4)
+    min_ask_all = float(
+        pool_cfg["min_entry_ask"]
+        if "min_entry_ask" in pool_cfg
+        else round(min(float(m["params"].get("min_entry_ask", 0.48)) for m in members), 4)
+    )
+    max_ask_all = float(
+        pool_cfg["max_entry_ask"]
+        if "max_entry_ask" in pool_cfg
+        else round(max(float(m["params"].get("max_entry_ask", 0.80)) for m in members), 4)
+    )
 
     strategy_profile = {
         "name": pool_name,
@@ -217,6 +237,7 @@ def build_pool_strategy(pool_cfg):
         s_outer = outer_state["session"]
         c_outer = outer_state["continuous"]
 
+        all_signals = []
         candidates = []
         for m in members:
             if not (m["entry_start"] <= el_f <= m["entry_end"]):
@@ -225,8 +246,6 @@ def build_pool_strategy(pool_cfg):
             if bh is not None:
                 if hour is None or not (bh[0] <= hour < bh[1]):
                     continue
-            if m["tier"] >= 2 and sat_blocked:
-                continue
             if m["min_clean_rounds"] > 0 and rounds_view is not None:
                 hsec = m["history_lookback_seconds"]
                 cnt = clean_cache.get(hsec)
@@ -241,29 +260,52 @@ def build_pool_strategy(pool_cfg):
             s_ns = _member_state_ns(s_outer, mid)
             c_ns = _member_state_ns(c_outer, mid)
             sub_ctx = _build_sub_ctx(context, m, r_ns, s_ns, c_ns)
-            plan = m["decide"](sub_ctx)
+            if m["pre_params"] is not None:
+                sub_ctx["params"] = m["pre_params"](sub_ctx, m["params"])
+            try:
+                plan = m["decide"](sub_ctx)
+            except Exception:
+                errs = s_outer.setdefault("_pool_member_errors", {})
+                errs[mid] = int(errs.get(mid, 0)) + 1
+                plan = None
+            if m["post_decide"] is not None:
+                plan = m["post_decide"](sub_ctx, plan, r_ns, s_ns, hour)
             if isinstance(plan, dict) and plan.get("side") in ("up", "down"):
-                candidates.append((m, plan, s_ns))
+                item = (m, plan, r_ns, s_ns)
+                all_signals.append(item)
+                if m["tier"] == 1 or not sat_blocked:
+                    candidates.append(item)
+                else:
+                    _rollback_member_sent(m, s_ns, r_ns)
 
         if not candidates:
             return None
 
-        sides = {c[1]["side"] for c in candidates}
+        # 反向否决参考所有成员信号（即使 Tier-2 日内停手，仍保留反向风控否决能力）
+        sides = {c[1]["side"] for c in all_signals}
         if len(sides) > 1:
-            for m, _, s_ns in candidates:
-                _rollback_member_sent(m, s_ns)
+            for m, _, r_ns, s_ns in candidates:
+                _rollback_member_sent(m, s_ns, r_ns)
             s_outer["_pool_veto_count"] = int(s_outer.get("_pool_veto_count", 0)) + 1
             return None
 
-        winner, win_plan, win_sns = candidates[0]
-        for m, _, s_ns in candidates[1:]:
-            _rollback_member_sent(m, s_ns)
+        winner, win_plan, win_rns, win_sns = candidates[0]
+        for m, _, r_ns, s_ns in candidates[1:]:
+            _rollback_member_sent(m, s_ns, r_ns)
 
         side = win_plan["side"]
         raw_amt = win_plan.get("amount", winner["min_stake"])
-        amt = _clamp_amount(context, winner, side, raw_amt, len(candidates), consensus_boost)
+        amt = _clamp_amount(
+            context,
+            winner,
+            side,
+            raw_amt,
+            len(candidates),
+            consensus_boost,
+            no_res_above_ask=no_res_above_ask,
+        )
         if amt is None:
-            _rollback_member_sent(winner, win_sns)
+            _rollback_member_sent(winner, win_sns, win_rns)
             return None
 
         r_outer["_pool_owner"] = winner["id"]
